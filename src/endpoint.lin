@@ -1,0 +1,188 @@
+//! Endpoint parsing, config validation, and UTF-8 byte helpers for `etcd`.
+
+import std.strings
+
+/// Validated host, port, and TLS flag extracted from `EtcdConfig.endpoint`.
+pub struct ParsedEndpoint {
+	pub host: String
+	pub port: I64
+	pub tlsEnabled: Bool
+}
+
+fun HasControlOrSpace(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 { return true }
+		i += 1
+	}
+	false
+}
+
+fun HasCrLfOrNul(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == 0u8 || b == b'\r' || b == b'\n' { return true }
+		i += 1
+	}
+	false
+}
+
+fun ParsePortDigits(s: String) -> I64 ! EtcdError {
+	if s.Len() == 0 || s.Len() > 5 {
+		return .Err(EtcdError.InvalidConfig("invalid endpoint port: '" + s + "'"))
+	}
+	var val: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(EtcdError.InvalidConfig("non-numeric endpoint port: '" + s + "'"))
+		}
+		val = val * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if val <= 0 || val > 65535 {
+		return .Err(EtcdError.InvalidConfig("endpoint port out of range (1..65535): " + val.ToString()))
+	}
+	.Ok(val)
+}
+
+fun FindSubstring(haystack: String, needle: String) -> I64 {
+	let hLen = haystack.Len()
+	let nLen = needle.Len()
+	if nLen == 0 || nLen > hLen { return -1 }
+	var i: I64 = 0
+	for i + nLen <= hLen {
+		var matched = true
+		var j: I64 = 0
+		for j < nLen {
+			if haystack.ByteAt(i + j) != needle.ByteAt(j) {
+				matched = false
+				break
+			}
+			j += 1
+		}
+		if matched { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Validates and parses an etcd endpoint string (`http://host:port`, `https://host:port`, `host:port`, or `[::1]:port`).
+pub fun ParseEndpoint(endpoint: String, tlsOverride: Bool) -> ParsedEndpoint ! EtcdError {
+	if endpoint.Len() == 0 {
+		return .Err(EtcdError.InvalidConfig("endpoint must not be empty"))
+	}
+	if HasControlOrSpace(endpoint) {
+		return .Err(EtcdError.InvalidConfig("endpoint contains whitespace or control characters"))
+	}
+
+	var rest = endpoint
+	var useTls = tlsOverride
+	let schemeIdx = FindSubstring(endpoint, "://")
+	if schemeIdx >= 0 {
+		let scheme = String.FromBytes(endpoint.Bytes()[0..schemeIdx]).ToAsciiLower()
+		rest = String.FromBytes(endpoint.Bytes()[schemeIdx + 3..endpoint.Len()])
+		if scheme == "https" {
+			useTls = true
+		} else if scheme == "http" {
+			// Plaintext h2c unless caller explicitly enabled TLS on config.
+		} else {
+			return .Err(EtcdError.InvalidConfig("unsupported endpoint scheme: '" + scheme + "'"))
+		}
+	}
+
+	// Reject path/query/fragment/userinfo suffixes after authority.
+	var j: I64 = 0
+	for j < rest.Len() {
+		let b = rest.ByteAt(j)
+		if b == b'/' || b == b'?' || b == b'#' || b == b'@' {
+			return .Err(EtcdError.InvalidConfig("endpoint must be host:port without path or userinfo"))
+		}
+		j += 1
+	}
+
+	if rest.Len() == 0 {
+		return .Err(EtcdError.InvalidConfig("endpoint host is empty"))
+	}
+
+	var host = ""
+	var portStr = ""
+	if rest.ByteAt(0) == b'[' {
+		var closeIdx: I64 = -1
+		var k: I64 = 1
+		for k < rest.Len() {
+			if rest.ByteAt(k) == b']' {
+				closeIdx = k
+				break
+			}
+			k += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(EtcdError.InvalidConfig("malformed bracketed IPv6 host in endpoint"))
+		}
+		host = String.FromBytes(rest.Bytes()[1..closeIdx])
+		if closeIdx + 1 >= rest.Len() || rest.ByteAt(closeIdx + 1) != b':' {
+			return .Err(EtcdError.InvalidConfig("endpoint missing :port after IPv6 host"))
+		}
+		portStr = String.FromBytes(rest.Bytes()[closeIdx + 2..rest.Len()])
+	} else {
+		var colonIdx: I64 = -1
+		var k: I64 = 0
+		for k < rest.Len() {
+			if rest.ByteAt(k) == b':' {
+				if colonIdx >= 0 {
+					return .Err(EtcdError.InvalidConfig("ambiguous ':' in endpoint; wrap IPv6 addresses in [...]"))
+				}
+				colonIdx = k
+			}
+			k += 1
+		}
+		if colonIdx <= 0 {
+			return .Err(EtcdError.InvalidConfig("endpoint must specify host:port"))
+		}
+		host = String.FromBytes(rest.Bytes()[0..colonIdx])
+		portStr = String.FromBytes(rest.Bytes()[colonIdx + 1..rest.Len()])
+	}
+
+	if host.Len() == 0 {
+		return .Err(EtcdError.InvalidConfig("endpoint host is empty"))
+	}
+	let port = try ParsePortDigits(portStr)
+	.Ok(ParsedEndpoint{ host: host; port: port; tlsEnabled: useTls })
+}
+
+/// Validates all fields of `EtcdConfig` and returns the parsed endpoint.
+pub fun ValidateConfig(cfg: EtcdConfig) -> ParsedEndpoint ! EtcdError {
+	try cfg.limits.Validate()
+	if cfg.timeoutMs < 0 {
+		return .Err(EtcdError.InvalidConfig("timeoutMs must be >= 0"))
+	}
+	if cfg.connectTimeoutMs < 0 {
+		return .Err(EtcdError.InvalidConfig("connectTimeoutMs must be >= 0"))
+	}
+	if HasCrLfOrNul(cfg.authToken) {
+		return .Err(EtcdError.InvalidConfig("authToken contains invalid CR/LF/NUL bytes"))
+	}
+	if HasCrLfOrNul(cfg.serverName) {
+		return .Err(EtcdError.InvalidConfig("serverName contains invalid CR/LF/NUL bytes"))
+	}
+	ParseEndpoint(cfg.endpoint, cfg.tlsEnabled)
+}
+
+/// Converts a `String` into an owned `List[U8]` copy of its UTF-8 bytes.
+pub fun StrToBytes(s: String) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(s.Len())
+	if s.Len() > 0 {
+		out.AppendSlice(s.Bytes())
+	}
+	out
+}
+
+/// Converts a `List[U8]` into a `String` (zero-copy slice conversion).
+pub fun BytesToStr(bs: List[U8]) -> String {
+	if bs.Len() == 0 { return "" }
+	String.FromBytes(bs.AsSlice())
+}

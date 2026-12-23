@@ -1,0 +1,639 @@
+//! Layer 3 loopback E2E, P8 anti-deadlock, TLS verification, and 4-worker `--race` tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+// ============================================================================
+// Layer 3 (First per C19): 4-Worker Concurrent `--race` Load Test
+// ============================================================================
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestConcurrentRace4WorkersLoad(t: ^testing.Test) {
+	var srv = match StartMockEtcdServer(false, "") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("start mock server failed: " + e)
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	var cfg = EtcdConfig.ForEndpoint(srv.Endpoint())
+	cfg.timeoutMs = 3000
+	let client = match EtcdClient.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	// Open a live WatchStream while 4 workers hammer KV/Txn/Lease concurrently (P8 + --race).
+	let watchStream = match client.WatchPrefix("race/") {
+		.Ok(ws) => ws
+		.Err(e) => {
+			t.Fail("watch prefix failed: " + e.Format())
+			return
+		}
+	}
+	let watchDone = Channel[I64].New(1)
+	let watchTask = spawn {
+		var seen: I64 = 0
+		var steps: I64 = 0
+		for steps < 40 && seen < 8 {
+			match watchStream.NextEvent(150) {
+				.Ok(evOpt) => {
+					match evOpt {
+						.Some(_) => {
+							seen += 1
+						}
+						.None => break
+					}
+				}
+				.Err(e) => {
+					if e.kind == .Timeout {
+						steps += 1
+						continue
+					}
+					break
+				}
+			}
+			steps += 1
+		}
+		watchStream.Cancel()
+		_ = watchDone.TrySend(seen)
+	}
+
+	// Spawn 4 concurrent workers (C4: 4..8 workers, C2: tail-expression return, no early return).
+	let workers: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let c = client
+		let task = spawn {
+			var allOk = true
+			var i: I64 = 0
+			for i < 50 {
+				let k = "race/w" + wid.ToString() + "/k" + i.ToString()
+				let v = "val-" + wid.ToString() + "-" + i.ToString()
+				match c.Put(k, v) {
+					.Ok(_) => {}
+					.Err(_) => {
+						allOk = false
+					}
+				}
+				match c.Get(k) {
+					.Ok(opt) => {
+						match opt {
+							.Some(kv) => {
+								if kv.ValueString() != v {
+									allOk = false
+								}
+							}
+							.None => {
+								allOk = false
+							}
+						}
+					}
+					.Err(_) => {
+						allOk = false
+					}
+				}
+				if i % 10 == 0 {
+					match c.GrantLease(15) {
+						.Ok(lg) => {
+							match c.KeepAliveOnce(lg.id) {
+								.Ok(ka) => {
+									if ka.ttl <= 0 {
+										allOk = false
+									}
+								}
+								.Err(_) => {
+									allOk = false
+								}
+							}
+							match c.RevokeLease(lg.id) {
+								.Ok(_) => {}
+								.Err(_) => {
+									allOk = false
+								}
+							}
+						}
+						.Err(_) => {
+							allOk = false
+						}
+					}
+				}
+				i += 1
+			}
+			allOk
+		}
+		workers.Push(task)
+		w += 1
+	}
+
+	var wi: I64 = 0
+	for wi < workers.Len() {
+		let ok = workers[wi].Join()
+		t.Assert(ok, "worker " + wi.ToString() + " encountered an error")
+		wi += 1
+	}
+	watchTask.Join()
+	let watchedCount = match <-watchDone {
+		.Some(n) => n
+		.None => 0
+	}
+	t.Assert(watchedCount >= 8, "watch stream should receive live events during 4-worker load")
+
+	// Verify all 200 written keys are present via PrefixRange.
+	match client.PrefixRange("race/") {
+		.Ok(kvs) => t.Equal(kvs.Len(), 200)
+		.Err(e) => t.Fail("prefix range failed: " + e.Format())
+	}
+}
+
+// ============================================================================
+// Layer 3: Loopback E2E — KV, Txn, Lease, Watch (P8), Mutex, Auth, & TLS
+// ============================================================================
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackKvTxnLeaseAndOversizeReject(t: ^testing.Test) {
+	var srv = match StartMockEtcdServer(false, "secret-token") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("start mock server failed: " + e)
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	// 1. Missing auth token -> .RpcError (Unauthenticated = 16).
+	var unauthCfg = EtcdConfig.ForEndpoint(srv.Endpoint())
+	unauthCfg.timeoutMs = 2000
+	let unauthClient = match EtcdClient.Connect(unauthCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("unauth connect failed: " + e.Format())
+			return
+		}
+	}
+	match unauthClient.Put("a", "1") {
+		.Ok(_) => t.Fail("missing auth token must be rejected")
+		.Err(e) => {
+			t.Equal(e.kind, EtcdErrorKind.RpcError)
+			t.Equal(e.grpcStatus, 16)
+		}
+	}
+	unauthClient.Close()
+
+	// 2. Authenticated client with tight maxMessageBytes limit for adversarial oversize check.
+	var cfg = EtcdConfig.ForEndpoint(srv.Endpoint())
+	cfg.authToken = "secret-token"
+	cfg.timeoutMs = 2000
+	cfg.limits = EtcdLimits{ maxMessageBytes: 1024; maxWatchEvents: 64 }
+	let client = match EtcdClient.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("auth connect failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	// Oversized request (> 1024 bytes) must fail with .LimitExceeded before hitting network.
+	let bigVal: List[U8] = List[U8].WithCapacity(1200)
+	var bi: I64 = 0
+	for bi < 1200 {
+		bigVal.Push(b'x')
+		bi += 1
+	}
+	match client.PutBytes(StrToBytes("big"), bigVal, PutOptions.Default()) {
+		.Ok(_) => t.Fail("oversized Put must fail with LimitExceeded")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.LimitExceeded)
+	}
+
+	// Put / Get / PrefixRange / Delete.
+	match client.Put("app/a", "alpha") {
+		.Ok(r) => t.Assert(r.header.revision > 1)
+		.Err(e) => t.Fail("Put app/a failed: " + e.Format())
+	}
+	_ = client.Put("app/b", "beta")
+	_ = client.Put("other/c", "gamma")
+
+	match client.Get("app/a") {
+		.Ok(opt) => {
+			match opt {
+				.Some(kv) => {
+					t.Equal(kv.KeyString(), "app/a")
+					t.Equal(kv.ValueString(), "alpha")
+					t.Equal(kv.version, 1)
+				}
+				.None => t.Fail("expected app/a")
+			}
+		}
+		.Err(e) => t.Fail("Get failed: " + e.Format())
+	}
+	match client.Get("missing") {
+		.Ok(opt) => t.Assert(opt == .None)
+		.Err(e) => t.Fail("Get missing failed: " + e.Format())
+	}
+	match client.PrefixRange("app/") {
+		.Ok(kvs) => {
+			t.Equal(kvs.Len(), 2)
+			t.Equal(kvs[0].KeyString(), "app/a")
+			t.Equal(kvs[1].KeyString(), "app/b")
+		}
+		.Err(e) => t.Fail("PrefixRange failed: " + e.Format())
+	}
+
+	// Atomic Txn CAS: value == "alpha" -> update to "alpha2".
+	let txnOk = match client.Txn(TxnRequest{
+		compare: [TxnCompare.Value(StrToBytes("app/a"), .Equal, StrToBytes("alpha"))]
+		success: [.Put(StrToBytes("app/a"), StrToBytes("alpha2"), PutOptions.Default())]
+		failure: [.Range(StrToBytes("app/a"), RangeOptions.Default())]
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Txn CAS failed: " + e.Format())
+			return
+		}
+	}
+	t.Assert(txnOk.succeeded)
+
+	// Second Txn with stale value must take failure branch.
+	let txnFail = match client.Txn(TxnRequest{
+		compare: [TxnCompare.Value(StrToBytes("app/a"), .Equal, StrToBytes("alpha"))]
+		success: [.Put(StrToBytes("app/a"), StrToBytes("bad"), PutOptions.Default())]
+		failure: [.Range(StrToBytes("app/a"), RangeOptions.Default())]
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Txn failure branch failed: " + e.Format())
+			return
+		}
+	}
+	t.Assert(!txnFail.succeeded)
+
+	// Lease lifecycle: Grant -> PutWithLease -> KeepAliveOnce -> Revoke -> key deleted + KeepAliveOnce => .LeaseExpired.
+	let lease = match client.GrantLease(30) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("GrantLease failed: " + e.Format())
+			return
+		}
+	}
+	t.Assert(lease.id > 0)
+	t.Equal(lease.ttl, 30)
+	match client.PutWithLease("ephemeral/1", "temp", lease.id) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("PutWithLease failed: " + e.Format())
+	}
+	match client.KeepAliveOnce(lease.id) {
+		.Ok(ka) => {
+			t.Equal(ka.id, lease.id)
+			t.Equal(ka.ttl, 30)
+		}
+		.Err(e) => t.Fail("KeepAliveOnce failed: " + e.Format())
+	}
+	match client.RevokeLease(lease.id) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("RevokeLease failed: " + e.Format())
+	}
+	match client.Get("ephemeral/1") {
+		.Ok(opt) => t.Assert(opt == .None, "revoking lease must delete attached key")
+		.Err(e) => t.Fail("Get after revoke failed: " + e.Format())
+	}
+	match client.KeepAliveOnce(lease.id) {
+		.Ok(_) => t.Fail("KeepAliveOnce on revoked lease must return LeaseExpired")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.LeaseExpired)
+	}
+	match client.RevokeLease(lease.id) {
+		.Ok(_) => t.Fail("RevokeLease on unknown lease must return NotFound")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.NotFound)
+	}
+
+	// Delete single key.
+	match client.Delete("app/b") {
+		.Ok(d) => t.Equal(d.deleted, 1)
+		.Err(e) => t.Fail("Delete failed: " + e.Format())
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackWatchAntiDeadlockP8AndTimeout(t: ^testing.Test) {
+	var srv = match StartMockEtcdServer(false, "") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("start mock server failed: " + e)
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	var cfg = EtcdConfig.ForEndpoint(srv.Endpoint())
+	cfg.timeoutMs = 3000
+	let client = match EtcdClient.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	var wOpts = WatchOptions.Default()
+	wOpts.prefix = true
+	wOpts.prevKv = true
+	let ws = match client.Watch("cfg/", wOpts) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Watch failed: " + e.Format())
+			return
+		}
+	}
+
+	// 1. Timeout test (C8: >= 50ms Winsock floor).
+	match ws.NextEvent(80) {
+		.Ok(_) => t.Fail("expected Timeout when no events arrive")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.Timeout)
+	}
+
+	// 2. P8 Anti-Deadlock proof: goroutine A blocks inside WatchStream.NextEvent(2000) while
+	//    goroutine B executes Unary Put/Get/Delete on the SAME EtcdClient!
+	let started = Channel[Bool].New(1)
+	let watchTask = spawn {
+		_ = started.TrySend(true)
+		var gotPut = false
+		var gotDel = false
+		match ws.NextEvent(2000) {
+			.Ok(opt) => {
+				if let .Some(ev) = opt {
+					if ev.eventType == .Put && ev.kv.KeyString() == "cfg/port" && ev.kv.ValueString() == "8080" {
+						gotPut = true
+					}
+				}
+			}
+			.Err(_) => {}
+		}
+		match ws.NextEvent(2000) {
+			.Ok(opt) => {
+				if let .Some(ev) = opt {
+					if ev.eventType == .Delete && ev.kv.KeyString() == "cfg/port" {
+						if let .Some(prev) = ev.prevKv {
+							if prev.ValueString() == "8080" {
+								gotDel = true
+							}
+						}
+					}
+				}
+			}
+			.Err(_) => {}
+		}
+		gotPut && gotDel
+	}
+
+	_ = <-started
+	// Small delay so goroutine A is genuinely blocked in NextEvent(2000).
+	time.SleepMillis(50)
+
+	// Concurrent Unary RPCs MUST NOT deadlock!
+	match client.Put("cfg/port", "8080") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("concurrent Put during Watch failed: " + e.Format())
+	}
+	match client.Get("cfg/port") {
+		.Ok(opt) => {
+			match opt {
+				.Some(kv) => t.Equal(kv.ValueString(), "8080")
+				.None => t.Fail("expected cfg/port")
+			}
+		}
+		.Err(e) => t.Fail("concurrent Get during Watch failed: " + e.Format())
+	}
+	match client.Delete("cfg/port") {
+		.Ok(d) => t.Equal(d.deleted, 1)
+		.Err(e) => t.Fail("concurrent Delete during Watch failed: " + e.Format())
+	}
+
+	t.Assert(watchTask.Join(), "WatchStream must receive incremental Put and Delete with prevKv")
+	t.Assert(ws.WatchId() > 0)
+
+	// 3. Cancel via RST_STREAM -> NextEvent returns .Ok(.None).
+	ws.Cancel()
+	t.Assert(ws.IsClosed())
+	match ws.NextEvent(100) {
+		.Ok(opt) => t.Assert(opt == .None)
+		.Err(e) => t.Fail("NextEvent after Cancel should return .None, got: " + e.Format())
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackAtomicMutexContentionAndBlockingLock(t: ^testing.Test) {
+	var srv = match StartMockEtcdServer(false, "") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("start mock server failed: " + e)
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	let client = match EtcdClient.Connect(EtcdConfig.ForEndpoint(srv.Endpoint())) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	let m1 = match EtcdMutex.NewWithOwner(client, "/locks/job-1", "worker-1", 30) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("new mutex 1 failed: " + e.Format())
+			return
+		}
+	}
+	let m2 = match EtcdMutex.NewWithOwner(client, "/locks/job-1", "worker-2", 30) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("new mutex 2 failed: " + e.Format())
+			return
+		}
+	}
+
+	// 1. m1 acquires atomically via Lease + Txn CAS.
+	match m1.TryLock() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("m1 TryLock failed: " + e.Format())
+	}
+	t.Assert(m1.IsHeld())
+	t.Assert(m1.LeaseId() > 0)
+
+	// 2. Contention: m2 TryLock MUST return .LockHeld without overwriting m1's key.
+	match m2.TryLock() {
+		.Ok(_) => t.Fail("m2 TryLock must fail with LockHeld while m1 holds lock")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.LockHeld)
+	}
+	match client.Get("/locks/job-1") {
+		.Ok(opt) => {
+			match opt {
+				.Some(kv) => {
+					t.Equal(kv.ValueString(), "worker-1")
+					t.Equal(kv.lease, m1.LeaseId())
+				}
+				.None => t.Fail("lock key should still exist")
+			}
+		}
+		.Err(e) => t.Fail("Get lock key failed: " + e.Format())
+	}
+
+	// 3. Blocking Lock(timeoutMs): m2 waits while m1 unlocks after 80ms, then m2 acquires!
+	let m2Task = spawn {
+		var acquired = false
+		match m2.Lock(2000) {
+			.Ok(_) => {
+				acquired = true
+			}
+			.Err(_) => {}
+		}
+		acquired
+	}
+	time.SleepMillis(80)
+	match m1.Unlock() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("m1 Unlock failed: " + e.Format())
+	}
+	t.Assert(!m1.IsHeld())
+
+	t.Assert(m2Task.Join(), "m2 Lock should succeed once m1 unlocks")
+	t.Assert(m2.IsHeld())
+	match m2.Unlock() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("m2 Unlock failed: " + e.Format())
+	}
+	// Key must be deleted after Unlock.
+	match client.Get("/locks/job-1") {
+		.Ok(opt) => t.Assert(opt == .None)
+		.Err(e) => t.Fail("Get after Unlock failed: " + e.Format())
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackTlsStrictVerificationAndE2e(t: ^testing.Test) {
+	var srv = match StartMockEtcdServer(true, "tls-token") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("start TLS mock server failed: " + e)
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	// 1. Adversarial: untrusted self-signed cert without rootCaPem MUST fail with .Tls.
+	var badCfg = EtcdConfig.ForEndpoint(srv.Endpoint())
+	badCfg.serverName = "localhost"
+	badCfg.timeoutMs = 2000
+	match EtcdClient.Connect(badCfg) {
+		.Ok(c) => {
+			c.Close()
+			t.Fail("untrusted cert must be rejected")
+		}
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.Tls)
+	}
+
+	// 2. Adversarial: trusted CA but wrong serverName MUST fail with .Tls.
+	var wrongHost = EtcdConfig.ForEndpoint(srv.Endpoint())
+	wrongHost.rootCaPem = srv.certPem
+	wrongHost.serverName = "wrong.example.com"
+	wrongHost.timeoutMs = 2000
+	match EtcdClient.Connect(wrongHost) {
+		.Ok(c) => {
+			c.Close()
+			t.Fail("hostname mismatch must be rejected")
+		}
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.Tls)
+	}
+
+	// 3. Valid TLS 1.3 + ALPN h2 + rootCaPem + Authorization header: Put, Get, and Watch!
+	var okCfg = EtcdConfig.ForEndpoint(srv.Endpoint())
+	okCfg.rootCaPem = srv.certPem
+	okCfg.serverName = "localhost"
+	okCfg.authToken = "tls-token"
+	okCfg.timeoutMs = 3000
+	let client = match EtcdClient.Connect(okCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("valid TLS connect failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	let ws = match client.Watch("tls/key", WatchOptions.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TLS Watch failed: " + e.Format())
+			return
+		}
+	}
+	let watchTask = spawn {
+		var ok = false
+		match ws.NextEvent(2000) {
+			.Ok(opt) => {
+				if let .Some(ev) = opt {
+					if ev.kv.ValueString() == "encrypted" {
+						ok = true
+					}
+				}
+			}
+			.Err(_) => {}
+		}
+		ws.Cancel()
+		ok
+	}
+	time.SleepMillis(50)
+
+	match client.Put("tls/key", "encrypted") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("TLS Put failed: " + e.Format())
+	}
+	match client.Get("tls/key") {
+		.Ok(opt) => {
+			match opt {
+				.Some(kv) => t.Equal(kv.ValueString(), "encrypted")
+				.None => t.Fail("TLS Get missing key")
+			}
+		}
+		.Err(e) => t.Fail("TLS Get failed: " + e.Format())
+	}
+	t.Assert(watchTask.Join(), "TLS WatchStream must receive encrypted Put event")
+}

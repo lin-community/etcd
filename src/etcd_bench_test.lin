@@ -1,0 +1,117 @@
+//! Layer 4 benchmarks for `etcd` (4 named `@Bench` targets with `b.Keep` and rotating samples).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchEncodePutReq(b: ^testing.Bench) {
+	let keys: List[List[U8]] = [StrToBytes("/services/api/node-01"), StrToBytes("/services/db/primary"), StrToBytes("/config/feature/dark-mode"), StrToBytes("/locks/scheduler/tick-99")]
+	let vals: List[List[U8]] = [StrToBytes("10.0.0.11:8080"), StrToBytes("postgres://10.0.0.20:5432/prod"), StrToBytes("{\"enabled\":true,\"rollout\":50}"), StrToBytes("worker-42")]
+	var opts = PutOptions.Default()
+	opts.lease = 7587860224950504451
+	opts.prevKv = true
+	let idx = box 0
+	b.Iter(() => {
+		let cur = *idx
+		*idx = cur + 1
+		let k = keys[cur & 3]
+		let v = vals[cur & 3]
+		let encoded = EncodePutRequest(k, v, opts)
+		b.Keep(encoded.Len())
+	})
+}
+
+@Bench
+fun BenchDecodeRangeResp(b: ^testing.Bench) {
+	let limits = EtcdLimits.Default()
+	let samples: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let kvs: List[KvPair] = []
+		var j: I64 = 0
+		for j < 4 {
+			kvs.Push(KvPair{
+				key: StrToBytes("/services/node-" + s.ToString() + "-" + j.ToString())
+				value: StrToBytes("{\"host\":\"10.0." + s.ToString() + "." + j.ToString() + "\",\"port\":8080}")
+				createRevision: 100 + j
+				modRevision: 200 + s * 10 + j
+				version: 3
+				lease: 90001 + j
+			})
+			j += 1
+		}
+		let resp = RangeResponse{
+			header: ResponseHeader{
+				clusterId: 14841639068965178418u64
+				memberId: 10276657743932975437u64
+				revision: 500 + s
+				raftTerm: 7u64
+			}
+			kvs: kvs
+			more: false
+			count: 4
+		}
+		samples.Push(EncodeRangeResponse(resp))
+		s += 1
+	}
+	let idx = box 0
+	b.Iter(() => {
+		let cur = *idx
+		*idx = cur + 1
+		let wire = samples[cur & 3]
+		match DecodeRangeResponse(wire, limits) {
+			.Ok(r) => b.Keep(r.kvs.Len() + r.header.revision)
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchPrefixRangeEnd(b: ^testing.Bench) {
+	let prefixes: List[List[U8]] = [StrToBytes("/services/api/"), StrToBytes("/config/prod/v1/"), [0x61u8, 0xFFu8, 0xFFu8], [0xFFu8, 0xFFu8, 0xFFu8]]
+	let idx = box 0
+	b.Iter(() => {
+		let cur = *idx
+		*idx = cur + 1
+		let p = prefixes[cur & 3]
+		let end = PrefixRangeEnd(p)
+		b.Keep(end.Len())
+	})
+}
+
+@When(BuildTarget.HAS_NET)
+@Bench
+fun BenchLoopbackPutGet(b: ^testing.Bench) {
+	var srv = match StartMockEtcdServer(false, "") {
+		.Ok(s) => s
+		.Err(e) => panic ("bench mock server failed: " + e)
+	}
+	var cfg = EtcdConfig.ForEndpoint(srv.Endpoint())
+	cfg.timeoutMs = 5000
+	let client = match EtcdClient.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => panic ("bench connect failed: " + e.Format())
+	}
+	let keys: List[String] = ["bench/k0", "bench/k1", "bench/k2", "bench/k3"]
+	let vals: List[String] = ["payload-alpha-0001", "payload-beta-0002", "payload-gamma-0003", "payload-delta-0004"]
+	let idx = box 0
+	b.Iter(() => {
+		let cur = *idx
+		*idx = cur + 1
+		let k = keys[cur & 3]
+		let v = vals[cur & 3]
+		var acc: I64 = 0
+		if let .Ok(pr) = client.Put(k, v) {
+			acc += pr.header.revision
+		}
+		if let .Ok(opt) = client.Get(k) {
+			if let .Some(kv) = opt {
+				acc += kv.value.Len()
+			}
+		}
+		b.Keep(acc)
+	})
+	client.Close()
+	srv.Close()
+}

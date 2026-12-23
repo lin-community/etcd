@@ -1,0 +1,134 @@
+//! Structured error types for the pure-Lin etcd v3 client.
+
+/// Categorized error kinds returned by `etcd` operations.
+pub enum EtcdErrorKind {
+	InvalidConfig
+	RpcError
+	NotFound
+	LockHeld
+	LeaseExpired
+	LimitExceeded
+	Timeout
+	Network
+	Tls
+}
+
+def EtcdErrorKind {
+	/// Returns a stable uppercase name for this error kind.
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidConfig => "INVALID_CONFIG"
+			.RpcError => "RPC_ERROR"
+			.NotFound => "NOT_FOUND"
+			.LockHeld => "LOCK_HELD"
+			.LeaseExpired => "LEASE_EXPIRED"
+			.LimitExceeded => "LIMIT_EXCEEDED"
+			.Timeout => "TIMEOUT"
+			.Network => "NETWORK"
+			.Tls => "TLS"
+		}
+	}
+
+	/// Returns an integer discriminant for equality checks.
+	pub fun Code(self) -> I64 {
+		match self {
+			.InvalidConfig => 1
+			.RpcError => 2
+			.NotFound => 3
+			.LockHeld => 4
+			.LeaseExpired => 5
+			.LimitExceeded => 6
+			.Timeout => 7
+			.Network => 8
+			.Tls => 9
+		}
+	}
+}
+
+def EtcdErrorKind: Eq {
+	pub fun Eq(self, other: EtcdErrorKind) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+def EtcdErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Structured error returned by all `etcd` APIs.
+pub struct EtcdError {
+	pub kind: EtcdErrorKind
+	pub message: String
+	pub grpcStatus: I64 = 0
+}
+
+def EtcdError {
+	/// Creates an `EtcdError` with the given kind and message.
+	pub fun New(kind: EtcdErrorKind, message: String) -> EtcdError {
+		EtcdError{ kind: kind; message: message; grpcStatus: 0 }
+	}
+
+	/// Creates an `EtcdError` carrying an underlying gRPC status code.
+	pub fun WithGrpcStatus(kind: EtcdErrorKind, message: String, grpcStatus: I64) -> EtcdError {
+		EtcdError{ kind: kind; message: message; grpcStatus: grpcStatus }
+	}
+
+	/// Creates an `InvalidConfig` error.
+	pub fun InvalidConfig(msg: String) -> EtcdError {
+		EtcdError.New(.InvalidConfig, msg)
+	}
+
+	/// Creates an `RpcError` error with an optional gRPC status code.
+	pub fun RpcError(msg: String, statusCode: I64) -> EtcdError {
+		EtcdError.WithGrpcStatus(.RpcError, msg, statusCode)
+	}
+
+	/// Creates a `NotFound` error.
+	pub fun NotFound(msg: String) -> EtcdError {
+		EtcdError.New(.NotFound, msg)
+	}
+
+	/// Creates a `LockHeld` error.
+	pub fun LockHeld(msg: String) -> EtcdError {
+		EtcdError.New(.LockHeld, msg)
+	}
+
+	/// Creates a `LeaseExpired` error.
+	pub fun LeaseExpired(msg: String) -> EtcdError {
+		EtcdError.New(.LeaseExpired, msg)
+	}
+
+	/// Creates a `LimitExceeded` error.
+	pub fun LimitExceeded(msg: String) -> EtcdError {
+		EtcdError.New(.LimitExceeded, msg)
+	}
+
+	/// Creates a `Timeout` error.
+	pub fun Timeout(msg: String) -> EtcdError {
+		EtcdError.New(.Timeout, msg)
+	}
+
+	/// Creates a `Network` error.
+	pub fun Network(msg: String) -> EtcdError {
+		EtcdError.New(.Network, msg)
+	}
+
+	/// Creates a `Tls` error.
+	pub fun Tls(msg: String) -> EtcdError {
+		EtcdError.New(.Tls, msg)
+	}
+
+	/// Formats this error as `"etcd(<KIND>): <message>"`.
+	pub fun Format(self) -> String {
+		if self.message.Len() == 0 { return "etcd(" + self.kind.Name() + ")" }
+		"etcd(" + self.kind.Name() + "): " + self.message
+	}
+}
+
+def EtcdError: ToString {
+	pub fun ToString(self) -> String {
+		self.Format()
+	}
+}

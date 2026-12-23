@@ -1,0 +1,514 @@
+//! Sans-IO etcd v3 protobuf binary wire codec for KV, Txn, and `PrefixRangeEnd`.
+//!
+//! Field numbers follow upstream `etcdserverpb/rpc.proto` and `mvccpb/kv.proto`.
+
+import protobuf
+
+/// Computes the exclusive upper bound `range_end` for an etcd v3 prefix query.
+///
+/// Mirrors official etcd `GetPrefixRangeEnd`:
+/// - Empty prefix returns `[0x00]` (matches all keys).
+/// - All-`0xFF` prefix returns `[0x00]` (unbounded upper end).
+/// - Otherwise increments the rightmost byte `< 0xFF` and truncates trailing `0xFF` bytes.
+pub fun PrefixRangeEnd(prefix: List[U8]) -> List[U8] {
+	let n = prefix.Len()
+	if n == 0 { return [0u8] }
+	var i = n - 1
+	for i >= 0 {
+		if prefix[i] < 0xFFu8 {
+			let out: List[U8] = List[U8].WithCapacity(i + 1)
+			if i > 0 {
+				out.AppendSlice(prefix[0..i])
+			}
+			out.Push((prefix[i] as I64 + 1) as U8)
+			return out
+		}
+		i -= 1
+	}
+	[0u8]
+}
+
+/// Convenience helper computing `PrefixRangeEnd` directly from a UTF-8 `String` prefix.
+pub fun PrefixRangeEndStr(prefix: String) -> List[U8] {
+	let n = prefix.Len()
+	if n == 0 { return [0u8] }
+	let raw = prefix.Bytes()
+	var i = n - 1
+	for i >= 0 {
+		if raw[i] < 0xFFu8 {
+			let out: List[U8] = List[U8].WithCapacity(i + 1)
+			if i > 0 {
+				out.AppendSlice(raw[0..i])
+			}
+			out.Push((raw[i] as I64 + 1) as U8)
+			return out
+		}
+		i -= 1
+	}
+	[0u8]
+}
+
+fun MapProtoErr(e: protobuf.ProtoError) -> EtcdError {
+	EtcdError.RpcError("protobuf decode error: " + e.Message(), 13)
+}
+
+fun CheckMsgSize(len: I64, limits: EtcdLimits, label: String) -> Unit ! EtcdError {
+	if len > limits.maxMessageBytes {
+		return .Err(EtcdError.LimitExceeded(label + " size " + len.ToString() + " exceeds maxMessageBytes " + limits.maxMessageBytes.ToString()))
+	}
+	.Ok(.())
+}
+
+// ============================================================================
+// ResponseHeader & mvccpb.KeyValue
+// ============================================================================
+
+/// Encodes an `etcdserverpb.ResponseHeader`.
+pub fun EncodeResponseHeader(h: ResponseHeader) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	if h.clusterId != 0u64 {
+		w.WriteUInt64Field(1 as I32, h.clusterId)
+	}
+	if h.memberId != 0u64 {
+		w.WriteUInt64Field(2 as I32, h.memberId)
+	}
+	if h.revision != 0 {
+		w.WriteInt64Field(3 as I32, h.revision)
+	}
+	if h.raftTerm != 0u64 {
+		w.WriteUInt64Field(4 as I32, h.raftTerm)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.ResponseHeader` from a bounded `ProtoReader`.
+pub fun DecodeResponseHeaderReader(var r: protobuf.ProtoReader) -> ResponseHeader ! EtcdError {
+	var h = ResponseHeader.Empty()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				h.clusterId = match r.ReadUInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				h.memberId = match r.ReadUInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				h.revision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				h.raftTerm = match r.ReadUInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(h)
+}
+
+/// Encodes a `mvccpb.KeyValue`.
+pub fun EncodeKeyValue(kv: KvPair) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	if kv.key.Len() > 0 {
+		w.WriteBytesField(1 as I32, kv.key)
+	}
+	if kv.createRevision != 0 {
+		w.WriteInt64Field(2 as I32, kv.createRevision)
+	}
+	if kv.modRevision != 0 {
+		w.WriteInt64Field(3 as I32, kv.modRevision)
+	}
+	if kv.version != 0 {
+		w.WriteInt64Field(4 as I32, kv.version)
+	}
+	if kv.value.Len() > 0 {
+		w.WriteBytesField(5 as I32, kv.value)
+	}
+	if kv.lease != 0 {
+		w.WriteInt64Field(6 as I32, kv.lease)
+	}
+	w.Bytes()
+}
+
+/// Decodes a `mvccpb.KeyValue` from a bounded `ProtoReader`.
+pub fun DecodeKeyValueReader(var r: protobuf.ProtoReader) -> KvPair ! EtcdError {
+	var kv = KvPair.Empty()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				kv.key = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				kv.createRevision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				kv.modRevision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				kv.version = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			5 => {
+				kv.value = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			6 => {
+				kv.lease = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(kv)
+}
+
+// ============================================================================
+// KV: Range / Put / DeleteRange
+// ============================================================================
+
+/// Encodes an `etcdserverpb.RangeRequest`.
+pub fun EncodeRangeRequest(key: List[U8], opts: RangeOptions) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	if key.Len() > 0 {
+		w.WriteBytesField(1 as I32, key)
+	}
+	if opts.rangeEnd.Len() > 0 {
+		w.WriteBytesField(2 as I32, opts.rangeEnd)
+	}
+	if opts.limit != 0 {
+		w.WriteInt64Field(3 as I32, opts.limit)
+	}
+	if opts.revision != 0 {
+		w.WriteInt64Field(4 as I32, opts.revision)
+	}
+	if opts.keysOnly {
+		w.WriteBoolField(8 as I32, true)
+	}
+	if opts.countOnly {
+		w.WriteBoolField(9 as I32, true)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.RangeRequest` into `(key, RangeOptions)`.
+pub fun DecodeRangeRequest(data: List[U8], limits: EtcdLimits) -> struct(List[U8], RangeOptions) ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "RangeRequest")
+	var r = protobuf.ProtoReader.New(data)
+	DecodeRangeRequestReader(var r)
+}
+
+fun DecodeRangeRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], RangeOptions) ! EtcdError {
+	var key: List[U8] = []
+	var opts = RangeOptions.Default()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				key = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				opts.rangeEnd = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				opts.limit = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				opts.revision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			8 => {
+				opts.keysOnly = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			9 => {
+				opts.countOnly = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(.(key, opts))
+}
+
+/// Encodes an `etcdserverpb.RangeResponse`.
+pub fun EncodeRangeResponse(resp: RangeResponse) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	let hdr = EncodeResponseHeader(resp.header)
+	if hdr.Len() > 0 {
+		w.WriteMessageField(1 as I32, hdr)
+	}
+	var i: I64 = 0
+	for i < resp.kvs.Len() {
+		w.WriteMessageField(2 as I32, EncodeKeyValue(resp.kvs[i]))
+		i += 1
+	}
+	if resp.more {
+		w.WriteBoolField(3 as I32, true)
+	}
+	if resp.count != 0 {
+		w.WriteInt64Field(4 as I32, resp.count)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.RangeResponse`, enforcing `limits.maxMessageBytes`.
+pub fun DecodeRangeResponse(data: List[U8], limits: EtcdLimits) -> RangeResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "RangeResponse")
+	var r = protobuf.ProtoReader.New(data)
+	DecodeRangeResponseReader(var r)
+}
+
+fun DecodeRangeResponseReader(var r: protobuf.ProtoReader) -> RangeResponse ! EtcdError {
+	var header = ResponseHeader.Empty()
+	let kvs: List[KvPair] = []
+	var more = false
+	var count: I64 = 0
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			2 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				kvs.Push(try DecodeKeyValueReader(var sub))
+			}
+			3 => {
+				more = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				count = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(RangeResponse{
+		header: header
+		kvs: kvs
+		more: more
+		count: count
+	})
+}
+
+/// Encodes an `etcdserverpb.PutRequest`.
+pub fun EncodePutRequest(key: List[U8], value: List[U8], opts: PutOptions) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	if key.Len() > 0 {
+		w.WriteBytesField(1 as I32, key)
+	}
+	if value.Len() > 0 {
+		w.WriteBytesField(2 as I32, value)
+	}
+	if opts.lease != 0 {
+		w.WriteInt64Field(3 as I32, opts.lease)
+	}
+	if opts.prevKv {
+		w.WriteBoolField(4 as I32, true)
+	}
+	if opts.ignoreValue {
+		w.WriteBoolField(5 as I32, true)
+	}
+	if opts.ignoreLease {
+		w.WriteBoolField(6 as I32, true)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.PutRequest` into `(key, value, PutOptions)`.
+pub fun DecodePutRequest(data: List[U8], limits: EtcdLimits) -> struct(List[U8], List[U8], PutOptions) ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "PutRequest")
+	var r = protobuf.ProtoReader.New(data)
+	DecodePutRequestReader(var r)
+}
+
+fun DecodePutRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], List[U8], PutOptions) ! EtcdError {
+	var key: List[U8] = []
+	var value: List[U8] = []
+	var opts = PutOptions.Default()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				key = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				value = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				opts.lease = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				opts.prevKv = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			5 => {
+				opts.ignoreValue = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			6 => {
+				opts.ignoreLease = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(.(key, value, opts))
+}
+
+/// Encodes an `etcdserverpb.PutResponse`.
+pub fun EncodePutResponse(resp: PutResponse) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	let hdr = EncodeResponseHeader(resp.header)
+	if hdr.Len() > 0 {
+		w.WriteMessageField(1 as I32, hdr)
+	}
+	if let .Some(prev) = resp.prevKv {
+		w.WriteMessageField(2 as I32, EncodeKeyValue(prev))
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.PutResponse`, enforcing `limits.maxMessageBytes`.
+pub fun DecodePutResponse(data: List[U8], limits: EtcdLimits) -> PutResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "PutResponse")
+	var r = protobuf.ProtoReader.New(data)
+	DecodePutResponseReader(var r)
+}
+
+fun DecodePutResponseReader(var r: protobuf.ProtoReader) -> PutResponse ! EtcdError {
+	var header = ResponseHeader.Empty()
+	var prevKv: ?KvPair = .None
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			2 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				prevKv = .Some(try DecodeKeyValueReader(var sub))
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(PutResponse{ header: header; prevKv: prevKv })
+}

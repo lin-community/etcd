@@ -1,0 +1,265 @@
+//! Layer 1 (Golden Vectors, PrefixRangeEnd, Differential Round-Trip) and Layer 2 (Adversarial) tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun AssertCodecBytesEq(t: ^testing.Test, got: List[U8], expected: List[U8], label: String) {
+	t.Assert(got.AsSlice() == expected.AsSlice(), label + ": byte mismatch")
+}
+
+// ============================================================================
+// Layer 1: etcd v3 Protobuf Golden Vectors & PrefixRangeEnd
+// ============================================================================
+
+@Test
+fun TestPrefixRangeEndBoundaries(t: ^testing.Test) {
+	// Standard ASCII prefix
+	AssertCodecBytesEq(t, PrefixRangeEnd(StrToBytes("foo")), StrToBytes("fop"), "foo -> fop")
+	AssertCodecBytesEq(t, PrefixRangeEndStr("cfg/"), StrToBytes("cfg0"), "cfg/ -> cfg0")
+
+	// Trailing 0xFF carry/truncation
+	AssertCodecBytesEq(t, PrefixRangeEnd([0x61u8, 0xFFu8]), [0x62u8], "a\\xFF -> b")
+	AssertCodecBytesEq(t, PrefixRangeEnd([0x01u8, 0xFFu8, 0xFFu8]), [0x02u8], "01 FF FF -> 02")
+
+	// All-0xFF edge cases -> [0x00] unbounded sentinel
+	AssertCodecBytesEq(t, PrefixRangeEnd([0xFFu8]), [0x00u8], "FF -> 00")
+	AssertCodecBytesEq(t, PrefixRangeEnd([0xFFu8, 0xFFu8, 0xFFu8]), [0x00u8], "FF FF FF -> 00")
+	AssertCodecBytesEq(t, PrefixRangeEndStr(""), [0x00u8], "empty -> 00")
+
+	// Empty / zero byte prefix
+	AssertCodecBytesEq(t, PrefixRangeEnd([]), [0x00u8], "empty list -> 00")
+	AssertCodecBytesEq(t, PrefixRangeEnd([0x00u8]), [0x01u8], "00 -> 01")
+}
+
+@Test
+fun TestProtobufGoldenVectors(t: ^testing.Test) {
+	let limits = EtcdLimits.Default()
+
+	// 1. PutRequest{ key: "foo", value: "bar", lease: 42, prev_kv: true }
+	var putOpts = PutOptions.Default()
+	putOpts.lease = 42
+	putOpts.prevKv = true
+	let putWire = EncodePutRequest(StrToBytes("foo"), StrToBytes("bar"), putOpts)
+	let putGolden: List[U8] = [0x0Au8, 0x03u8, 0x66u8, 0x6Fu8, 0x6Fu8, 0x12u8, 0x03u8, 0x62u8, 0x61u8, 0x72u8, 0x18u8, 0x2Au8, 0x20u8, 0x01u8]
+	AssertCodecBytesEq(t, putWire, putGolden, "PutRequest golden")
+	match DecodePutRequest(putGolden, limits) {
+		.Ok(dec) => {
+			t.Equal(BytesToStr(dec.0), "foo")
+			t.Equal(BytesToStr(dec.1), "bar")
+			t.Equal(dec.2.lease, 42)
+			t.Assert(dec.2.prevKv)
+		}
+		.Err(e) => t.Fail("decode PutRequest golden failed: " + e.Format())
+	}
+
+	// 2. RangeRequest{ key: "a", range_end: "b", limit: 10, keys_only: true }
+	var rOpts = RangeOptions.Default()
+	rOpts.rangeEnd = StrToBytes("b")
+	rOpts.limit = 10
+	rOpts.keysOnly = true
+	let rangeWire = EncodeRangeRequest(StrToBytes("a"), rOpts)
+	let rangeGolden: List[U8] = [0x0Au8, 0x01u8, 0x61u8, 0x12u8, 0x01u8, 0x62u8, 0x18u8, 0x0Au8, 0x40u8, 0x01u8]
+	AssertCodecBytesEq(t, rangeWire, rangeGolden, "RangeRequest golden")
+
+	// 3. mvccpb.KeyValue golden
+	let kv = KvPair{
+		key: StrToBytes("k")
+		value: StrToBytes("v")
+		createRevision: 2
+		modRevision: 5
+		version: 3
+		lease: 7
+	}
+	let kvWire = EncodeKeyValue(kv)
+	let kvGolden: List[U8] = [0x0Au8, 0x01u8, 0x6Bu8, 0x10u8, 0x02u8, 0x18u8, 0x05u8, 0x20u8, 0x03u8, 0x2Au8, 0x01u8, 0x76u8, 0x30u8, 0x07u8]
+	AssertCodecBytesEq(t, kvWire, kvGolden, "mvccpb.KeyValue golden")
+
+	// 4. LeaseGrantRequest{ TTL: 30 }
+	let leaseWire = EncodeLeaseGrantRequest(30, 0)
+	AssertCodecBytesEq(t, leaseWire, [0x08u8, 0x1Eu8], "LeaseGrantRequest golden")
+
+	// 5. WatchCreateRequest{ key: "cfg/", prefix: true, start_revision: 5, prev_kv: true }
+	var wOpts = WatchOptions.Default()
+	wOpts.prefix = true
+	wOpts.startRevision = 5
+	wOpts.prevKv = true
+	let watchWire = EncodeWatchCreateRequest(StrToBytes("cfg/"), wOpts)
+	let watchGolden: List[U8] = [0x0Au8, 0x10u8, 0x0Au8, 0x04u8, 0x63u8, 0x66u8, 0x67u8, 0x2Fu8, 0x12u8, 0x04u8, 0x63u8, 0x66u8, 0x67u8, 0x30u8, 0x18u8, 0x05u8, 0x30u8, 0x01u8]
+	AssertCodecBytesEq(t, watchWire, watchGolden, "WatchCreateRequest golden")
+	match DecodeWatchCreateRequest(watchGolden, limits) {
+		.Ok(wc) => {
+			t.Equal(BytesToStr(wc.key), "cfg/")
+			t.Equal(BytesToStr(wc.rangeEnd), "cfg0")
+			t.Equal(wc.startRevision, 5)
+			t.Assert(wc.prevKv)
+		}
+		.Err(e) => t.Fail("decode WatchCreateRequest golden failed: " + e.Format())
+	}
+
+	// 6. TxnRequest with create_revision == 0 CAS compare (verifies proto3 oneof field 5 is encoded!)
+	let txnWire = EncodeTxnRequest(TxnRequest{
+		compare: [TxnCompare.CreateRevision(StrToBytes("lock/a"), .Equal, 0)]
+		success: [.Put(StrToBytes("lock/a"), StrToBytes("owner"), PutOptions.Default())]
+		failure: [.Range(StrToBytes("lock/a"), RangeOptions.Default())]
+	})
+	match DecodeTxnRequest(txnWire, limits) {
+		.Ok(decTxn) => {
+			t.Equal(decTxn.compare.Len(), 1)
+			t.Equal(BytesToStr(decTxn.compare[0].key), "lock/a")
+			t.Equal(decTxn.compare[0].intTarget, 0)
+			t.Equal(decTxn.success.Len(), 1)
+			t.Equal(decTxn.failure.Len(), 1)
+		}
+		.Err(e) => t.Fail("decode TxnRequest failed: " + e.Format())
+	}
+}
+
+@Test
+fun TestDifferentialRoundTrip250Messages(t: ^testing.Test) {
+	// Deterministic PRNG differential round-trip across 250 RangeResponse payloads.
+	let limits = EtcdLimits.Default()
+	var seed: U64 = 0x9E3779B97F4A7C15u64
+	var i: I64 = 0
+	for i < 250 {
+		seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+		let rev = (seed >> 16u64 & 0xFFFFu64) as I64 + 1
+		let kLen = (seed >> 8u64 & 0x1Fu64) as I64 + 1
+		let keyBytes: List[U8] = List[U8].WithCapacity(kLen)
+		var j: I64 = 0
+		for j < kLen {
+			keyBytes.Push((i + j * 17 & 0x7F) as U8)
+			j += 1
+		}
+		let valBytes: List[U8] = [(i * 3 & 0xFF) as U8, (i * 7 + 1 & 0xFF) as U8, 0x00u8, 0xFFu8]
+		let kv = KvPair{
+			key: keyBytes
+			value: valBytes
+			createRevision: rev
+			modRevision: rev + 1
+			version: i % 9 + 1
+			lease: if i % 2 == 0 { 1000 + i } else { 0 }
+		}
+		let rr = RangeResponse{
+			header: ResponseHeader{
+				clusterId: 77u64
+				memberId: 88u64
+				revision: rev + 1
+				raftTerm: 4u64
+			}
+			kvs: [kv]
+			more: i % 3 == 0
+			count: 1
+		}
+		let enc = EncodeRangeResponse(rr)
+		match DecodeRangeResponse(enc, limits) {
+			.Ok(dec) => {
+				t.Equal(dec.header.revision, rr.header.revision)
+				t.Equal(dec.kvs.Len(), 1)
+				AssertCodecBytesEq(t, dec.kvs[0].key, kv.key, "diff key")
+				AssertCodecBytesEq(t, dec.kvs[0].value, kv.value, "diff val")
+				t.Equal(dec.kvs[0].lease, kv.lease)
+				t.Equal(dec.more, rr.more)
+			}
+			.Err(e) => {
+				t.Fail("diff decode failed at " + i.ToString() + ": " + e.Format())
+				return
+			}
+		}
+		i += 1
+	}
+}
+
+// ============================================================================
+// Layer 2: Adversarial Inputs, Bad Endpoints, & Exact Limits Pinching
+// ============================================================================
+
+@Test
+fun TestAdversarialEndpointsAndLimits(t: ^testing.Test) {
+	// Bad endpoints must return .InvalidConfig.
+	let badEndpoints: List[String] = ["", "   ", "ftp://127.0.0.1:2379", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:70000", "http://127.0.0.1:abc", "http://127.0.0.1:2379/extra", "http://127.0.0.1:2379\r\nX-Evil: 1", "http://[::1]", "http://a:b:2379"]
+	var i: I64 = 0
+	for i < badEndpoints.Len() {
+		match ParseEndpoint(badEndpoints[i], false) {
+			.Ok(_) => t.Fail("expected InvalidConfig for endpoint: " + badEndpoints[i])
+			.Err(e) => t.Equal(e.kind, EtcdErrorKind.InvalidConfig)
+		}
+		i += 1
+	}
+
+	// Valid endpoints including bracketed IPv6 and https auto-TLS.
+	match ParseEndpoint("https://[::1]:2379", false) {
+		.Ok(p) => {
+			t.Equal(p.host, "::1")
+			t.Equal(p.port, 2379)
+			t.Assert(p.tlsEnabled)
+		}
+		.Err(e) => t.Fail("valid IPv6 https failed: " + e.Format())
+	}
+
+	// CRLF header injection in authToken must be rejected.
+	var badCfg = EtcdConfig.Default()
+	badCfg.authToken = "Bearer abc\r\nx-injected: 1"
+	match ValidateConfig(badCfg) {
+		.Ok(_) => t.Fail("expected InvalidConfig for CRLF authToken")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.InvalidConfig)
+	}
+
+	// Exact boundary pinching: `limit` passes, `limit + 1` returns .LimitExceeded.
+	let payload = EncodePutRequest(StrToBytes("key"), StrToBytes("0123456789"), PutOptions.Default())
+	let exactLim = EtcdLimits{ maxMessageBytes: payload.Len(); maxWatchEvents: 4 }
+	match DecodePutRequest(payload, exactLim) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact limit should pass: " + e.Format())
+	}
+	let overLim = EtcdLimits{ maxMessageBytes: payload.Len() - 1; maxWatchEvents: 4 }
+	match DecodePutRequest(payload, overLim) {
+		.Ok(_) => t.Fail("payload > maxMessageBytes must fail")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.LimitExceeded)
+	}
+
+	// WatchResponse event count boundary: maxWatchEvents passes, maxWatchEvents + 1 fails.
+	let evs: List[WatchEvent] = []
+	var ei: I64 = 0
+	for ei < 3 {
+		evs.Push(WatchEvent{
+			eventType: .Put
+			kv: KvPair{
+				key: StrToBytes("k")
+				value: StrToBytes("v")
+				createRevision: 1
+				modRevision: 1
+				version: 1
+				lease: 0
+			}
+			prevKv: .None
+			watchId: 1
+			header: ResponseHeader.Empty()
+		})
+		ei += 1
+	}
+	let wBytes = EncodeWatchResponse(DecodedWatchResponse{
+		header: ResponseHeader.Empty()
+		watchId: 1
+		created: false
+		canceled: false
+		compactRevision: 0
+		cancelReason: ""
+		events: evs
+	})
+	match DecodeWatchResponse(wBytes, EtcdLimits{ maxMessageBytes: 4096; maxWatchEvents: 3 }) {
+		.Ok(r) => t.Equal(r.events.Len(), 3)
+		.Err(e) => t.Fail("exact maxWatchEvents should pass: " + e.Format())
+	}
+	match DecodeWatchResponse(wBytes, EtcdLimits{ maxMessageBytes: 4096; maxWatchEvents: 2 }) {
+		.Ok(_) => t.Fail("events > maxWatchEvents must fail")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.LimitExceeded)
+	}
+
+	// Truncated / malformed protobuf wire must return structured RpcError (0 panic).
+	let malformed: List[U8] = [0x0Au8, 0x7Fu8, 0x01u8, 0x02u8]
+	match DecodeRangeResponse(malformed, EtcdLimits.Default()) {
+		.Ok(_) => t.Fail("truncated RangeResponse must fail")
+		.Err(e) => t.Equal(e.kind, EtcdErrorKind.RpcError)
+	}
+}

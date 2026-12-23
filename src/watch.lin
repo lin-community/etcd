@@ -1,0 +1,459 @@
+//! Long-lived incremental etcd v3 `WatchStream` built directly on `grpc.H2Conn`.
+//!
+//! Never calls `GrpcClient.ServerStream` / `ServerStreamFull` (which block until
+//! `END_STREAM` and would permanently deadlock on persistent etcd watch streams).
+//! `NextEvent` runs completely outside any `EtcdClient` lock (P8).
+
+@file:When(BuildTarget.HAS_NET)
+
+import grpc
+import std.net
+import std.strings
+import std.time
+import tls
+
+fun IsTimeoutMessage(msg: String) -> Bool {
+	let lower = msg.ToAsciiLower()
+	lower.Contains("timed out") || lower.Contains("timeout") || lower.Contains("would block") || lower.Contains("temporarily unavailable") || lower.Contains("eagain") || lower.Contains("etimedout") || lower.Contains("10060")
+}
+
+fun IsTlsMessage(msg: String) -> Bool {
+	let lower = msg.ToAsciiLower()
+	lower.Contains("tls") || lower.Contains("alpn") || lower.Contains("certificate") || lower.Contains("handshake") || lower.Contains("root ca")
+}
+
+fun MapH2Err(err: grpc.H2Error, tlsContext: Bool) -> EtcdError {
+	match err {
+		.UnexpectedEof => EtcdError.Network("connection closed unexpectedly")
+		.GoAwayReceived(_, code, dbg) => EtcdError.Network("GOAWAY(" + code.Name() + "): " + dbg)
+		.RstStreamReceived(_, code) => EtcdError.Network("RST_STREAM(" + code.Name() + ")")
+		.IoError(msg) => {
+			if IsTimeoutMessage(msg) { return EtcdError.Timeout(msg) }
+			if tlsContext || IsTlsMessage(msg) { return EtcdError.Tls(msg) }
+			EtcdError.Network(msg)
+		}
+		_ => EtcdError.Network(err.Message())
+	}
+}
+
+fun MapGrpcStatusCode(code: I64, msg: String) -> EtcdError {
+	match code {
+		4 => EtcdError.Timeout(msg)
+		5 => EtcdError.NotFound(msg)
+		8 => EtcdError.LimitExceeded(msg)
+		14 => {
+			if IsTimeoutMessage(msg) { return EtcdError.Timeout(msg) }
+			if IsTlsMessage(msg) { return EtcdError.Tls(msg) }
+			EtcdError.Network(msg)
+		}
+		_ => EtcdError.RpcError(msg, code)
+	}
+}
+
+fun ReadBeU32(data: List[U8], off: I64) -> I64 {
+	let b0 = data[off] as I64
+	let b1 = data[off + 1] as I64
+	let b2 = data[off + 2] as I64
+	let b3 = data[off + 3] as I64
+	b0 << 24 | b1 << 16 | b2 << 8 | b3
+}
+
+fun ParseAsciiI64(s: String) -> ?I64 {
+	if s.Len() == 0 { return .None }
+	var val: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		val = val * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(val)
+}
+
+fun DialWatchTcp(host: String, port: I64, connectTimeoutMs: I64) -> net.TcpStream ! EtcdError {
+	let addrs = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => {
+			// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS localhost resolve fallback)
+			if host.ToAsciiLower() == "localhost" {
+				let lo: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
+				lo
+			} else {
+				return .Err(EtcdError.Network("resolve failed for '" + host + "': " + e.ToString()))
+			}
+		}
+	}
+	if addrs.Len() == 0 {
+		return .Err(EtcdError.Network("no addresses resolved for '" + host + "'"))
+	}
+	let timeout = if connectTimeoutMs > 0 { connectTimeoutMs } else { 5000 }
+	let opts = net.ConnectOptions{
+		timeout: time.Duration.FromMillis(timeout)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in addrs {
+		let addr = net.SocketAddr.New(ip, port as U16)
+		match net.TcpStream.ConnectWith(addr, opts) {
+			.Ok(s) => return .Ok(s)
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err(EtcdError.Network("connect failed for " + host + ":" + port.ToString() + ": " + lastErr))
+}
+
+struct WatchStreamState {
+	conn: grpc.H2Conn
+	rawTcp: net.TcpStream
+	streamId: U32
+	limits: EtcdLimits
+	dataBuf: List[U8]
+	dataOff: I64
+	pendingEvents: List[WatchEvent]
+	pendingHead: I64
+	watchId: I64
+	closed: Bool
+	eof: Bool
+}
+
+/// Persistent incremental etcd v3 Watch stream operating directly on an HTTP/2 connection.
+pub struct WatchStream {
+	state: ^WatchStreamState
+}
+
+/// Opens a dedicated HTTP/2 connection and creates an etcd v3 Watch stream without holding any `EtcdClient` lock.
+pub fun OpenWatchStream(cfg: EtcdConfig, parsed: ParsedEndpoint, key: List[U8], opts: WatchOptions) -> WatchStream ! EtcdError {
+	let reqBytes = EncodeWatchCreateRequest(key, opts)
+	try CheckMsgSize(reqBytes.Len(), cfg.limits, "WatchRequest")
+
+	var tcp = try DialWatchTcp(parsed.host, parsed.port, cfg.connectTimeoutMs)
+	if cfg.timeoutMs > 0 {
+		tcp.SetWriteTimeout(time.Duration.FromMillis(cfg.timeoutMs))
+	}
+
+	let transport = if parsed.tlsEnabled {
+		var tlsCfg = tls.TlsClientConfig.Default()
+		let verifyName = if cfg.serverName.Len() > 0 { cfg.serverName } else { parsed.host }
+		tlsCfg.serverName = verifyName
+		let alpn: List[String] = ["h2"]
+		tlsCfg.alpnProtocols = alpn
+		if cfg.timeoutMs > 0 {
+			tlsCfg.readTimeoutMs = cfg.timeoutMs
+			tlsCfg.writeTimeoutMs = cfg.timeoutMs
+		}
+		if cfg.rootCaPem.Len() > 0 {
+			if let .Err(e) = tlsCfg.AddRootCaPem(cfg.rootCaPem) {
+				tcp.Close()
+				return .Err(EtcdError.Tls("invalid root CA PEM: " + e))
+			}
+		}
+		let tlsStream = match tls.TlsClient.Handshake(tcp, verifyName, tlsCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcp.Close()
+				return .Err(EtcdError.Tls("watch TLS handshake failed: " + e))
+			}
+		}
+		if tlsStream.NegotiatedAlpn() != "h2" {
+			var ts = tlsStream
+			ts.Close()
+			return .Err(EtcdError.Tls("watch TLS ALPN mismatch: expected 'h2', got '" + tlsStream.NegotiatedAlpn() + "'"))
+		}
+		grpc.Transport.Tls(tlsStream)
+	} else {
+		grpc.Transport.Plain(tcp)
+	}
+
+	var conn = match grpc.H2Conn.ClientHandshakeTransport(transport) {
+		.Ok(c) => c
+		.Err(e) => {
+			var tr = transport
+			tr.Close()
+			return .Err(MapH2Err(e, parsed.tlsEnabled))
+		}
+	}
+
+	let sid = 1u32
+	let scheme = if parsed.tlsEnabled { "https" } else { "http" }
+	let authority = parsed.host + ":" + parsed.port.ToString()
+	let hdrs: List[grpc.HpackHeader] = List[grpc.HpackHeader].WithCapacity(8)
+	hdrs.Push(grpc.HpackHeader.New(":method", "POST"))
+	hdrs.Push(grpc.HpackHeader.New(":scheme", scheme))
+	hdrs.Push(grpc.HpackHeader.New(":path", METHOD_WATCH_WATCH))
+	hdrs.Push(grpc.HpackHeader.New(":authority", authority))
+	hdrs.Push(grpc.HpackHeader.New("content-type", grpc.GRPC_CONTENT_TYPE))
+	hdrs.Push(grpc.HpackHeader.New("te", "trailers"))
+	hdrs.Push(grpc.HpackHeader.New("user-agent", "etcd-lin/0.1.0"))
+	if cfg.authToken.Len() > 0 {
+		hdrs.Push(grpc.HpackHeader.New("authorization", cfg.authToken))
+	}
+
+	// Open bidirectional gRPC Watch stream with endStream=false on both HEADERS and DATA.
+	if let .Err(e) = conn.SendHeaders(sid, hdrs, false) {
+		conn.Close()
+		return .Err(MapH2Err(e, false))
+	}
+	let framed = grpc.EncodeGrpcMessage(reqBytes)
+	if let .Err(e) = conn.SendData(sid, framed, false) {
+		conn.Close()
+		return .Err(MapH2Err(e, false))
+	}
+
+	let st = box WatchStreamState{
+		conn: conn
+		rawTcp: tcp
+		streamId: sid
+		limits: cfg.limits
+		dataBuf: []
+		dataOff: 0
+		pendingEvents: []
+		pendingHead: 0
+		watchId: 0
+		closed: false
+		eof: false
+	}
+	.Ok(WatchStream{ state: st })
+}
+
+fun PopPendingEvent(st: ^WatchStreamState) -> ?WatchEvent {
+	if st.pendingHead >= st.pendingEvents.Len() { return .None }
+	let ev = st.pendingEvents[st.pendingHead]
+	st.pendingHead += 1
+	if st.pendingHead >= st.pendingEvents.Len() {
+		st.pendingEvents.Clear()
+		st.pendingHead = 0
+	} else if st.pendingHead >= 64 && st.pendingHead * 2 >= st.pendingEvents.Len() {
+		let remLen = st.pendingEvents.Len() - st.pendingHead
+		let next: List[WatchEvent] = List[WatchEvent].WithCapacity(remLen)
+		var i = st.pendingHead
+		for i < st.pendingEvents.Len() {
+			next.Push(st.pendingEvents[i])
+			i += 1
+		}
+		st.pendingEvents = next
+		st.pendingHead = 0
+	}
+	.Some(ev)
+}
+
+fun CompactWatchDataBuf(st: ^WatchStreamState) {
+	if st.dataOff <= 0 { return }
+	let total = st.dataBuf.Len()
+	if st.dataOff >= total {
+		st.dataBuf.Clear()
+		st.dataOff = 0
+		return
+	}
+	if st.dataOff >= 4096 || st.dataOff * 2 >= total {
+		let rem = total - st.dataOff
+		let next: List[U8] = List[U8].WithCapacity(rem)
+		next.AppendSlice(st.dataBuf[st.dataOff..total])
+		st.dataBuf = next
+		st.dataOff = 0
+	}
+}
+
+fun ExtractTrailersStatus(hdrs: List[grpc.HpackHeader]) -> ?EtcdError {
+	var codeOpt: ?I64 = .None
+	var msg = ""
+	var i: I64 = 0
+	for i < hdrs.Len() {
+		let name = hdrs[i].name.ToAsciiLower()
+		if name == "grpc-status" {
+			codeOpt = ParseAsciiI64(hdrs[i].value)
+		} else if name == "grpc-message" {
+			msg = grpc.PercentDecodeGrpcMessage(hdrs[i].value)
+		}
+		i += 1
+	}
+	if let .Some(code) = codeOpt {
+		if code != 0 {
+			return .Some(MapGrpcStatusCode(code, if msg.Len() > 0 { msg } else { "watch rpc failed" }))
+		}
+	}
+	.None
+}
+
+def WatchStream {
+	/// Returns the server-assigned watch ID once a WatchResponse frame has been received (`0` before).
+	pub fun WatchId(self) -> I64 {
+		self.state.watchId
+	}
+
+	/// Returns `true` if `Cancel()` or `Close()` has been called.
+	pub fun IsClosed(self) -> Bool {
+		self.state.closed
+	}
+
+	/// Reads the next incremental `WatchEvent`, waiting up to `timeoutMs` milliseconds (`0` = no timeout).
+	///
+	/// - Returns `.Ok(.Some(event))` when an event arrives.
+	/// - Returns `.Ok(.None)` on clean cancel/close/EOF.
+	/// - Returns `.Err(EtcdError{ kind: .Timeout, ... })` on read timeout (stream stays usable).
+	/// - Executes completely outside any `EtcdClient` lock so concurrent Unary/Lease RPCs never block.
+	pub fun NextEvent(self, timeoutMs: I64) -> ?WatchEvent ! EtcdError {
+		let st = self.state
+		if let .Some(ev) = PopPendingEvent(st) {
+			return .Ok(.Some(ev))
+		}
+		if st.closed { return .Ok(.None) }
+
+		let start = time.Instant.Now()
+		for {
+			// 1. Drain any already-buffered complete 5-byte length-prefixed gRPC frame first.
+			let avail = st.dataBuf.Len() - st.dataOff
+			if avail >= grpc.GRPC_FRAME_HEADER_LEN {
+				let msgLen = ReadBeU32(st.dataBuf, st.dataOff + 1)
+				if msgLen > st.limits.maxMessageBytes {
+					st.eof = true
+					return .Err(EtcdError.LimitExceeded("watch frame size " + msgLen.ToString() + " exceeds maxMessageBytes " + st.limits.maxMessageBytes.ToString()))
+				}
+				if avail >= grpc.GRPC_FRAME_HEADER_LEN + msgLen {
+					let decodedFrame = match grpc.DecodeGrpcFrameAt(st.dataBuf, st.dataOff, st.limits.maxMessageBytes) {
+						.Ok(pair) => pair
+						.Err(ge) => {
+							st.eof = true
+							return .Err(MapGrpcStatusCode(ge.status.Code(), ge.message))
+						}
+					}
+					st.dataOff = decodedFrame.1
+					CompactWatchDataBuf(st)
+					if decodedFrame.0.compressed {
+						st.eof = true
+						return .Err(EtcdError.RpcError("compressed gRPC watch frames are unsupported", 12))
+					}
+					let resp = try DecodeWatchResponse(decodedFrame.0.data, st.limits)
+					if resp.watchId != 0 {
+						st.watchId = resp.watchId
+					}
+					if resp.canceled {
+						st.eof = true
+						if resp.cancelReason.Len() > 0 && !st.closed {
+							return .Err(EtcdError.RpcError("watch canceled: " + resp.cancelReason, 1))
+						}
+						return .Ok(.None)
+					}
+					if resp.events.Len() > 0 {
+						let queued = st.pendingEvents.Len() - st.pendingHead
+						if queued + resp.events.Len() > st.limits.maxWatchEvents {
+							return .Err(EtcdError.LimitExceeded("buffered watch events exceed maxWatchEvents " + st.limits.maxWatchEvents.ToString()))
+						}
+						var i: I64 = 0
+						for i < resp.events.Len() {
+							st.pendingEvents.Push(resp.events[i])
+							i += 1
+						}
+						return .Ok(PopPendingEvent(st))
+					}
+					// Frame had 0 events (e.g. `created = true` ack or progress notify); continue.
+					continue
+				}
+			}
+
+			if st.eof || st.closed { return .Ok(.None) }
+
+			// 2. Apply remaining read timeout directly on socket before blocking on ReadEvent.
+			if timeoutMs > 0 {
+				let elapsed = start.Elapsed().AsMillis()
+				let rem = timeoutMs - elapsed
+				if rem <= 0 { return .Err(EtcdError.Timeout("watch NextEvent timed out")) }
+				var tcp = st.rawTcp
+				tcp.SetReadTimeout(time.Duration.FromMillis(rem))
+				st.conn.SetReadTimeoutMs(rem)
+			} else if timeoutMs == 0 {
+				var tcp = st.rawTcp
+				tcp.SetReadTimeout(time.Duration.Zero())
+				st.conn.SetReadTimeoutMs(0)
+			}
+
+			match st.conn.ReadEvent() {
+				.Ok(h2ev) => {
+					match h2ev {
+						.Headers(sid, hdrs, endStream) => {
+							if sid != st.streamId { continue }
+							if let .Some(err) = ExtractTrailersStatus(hdrs) {
+								st.eof = true
+								return .Err(err)
+							}
+							if endStream {
+								st.eof = true
+							}
+						}
+						.Data(sid, chunk, endStream) => {
+							if sid != st.streamId { continue }
+							let buffered = st.dataBuf.Len() - st.dataOff
+							let maxBuf = st.limits.maxMessageBytes + grpc.GRPC_FRAME_HEADER_LEN + 65536
+							if buffered + chunk.Len() > maxBuf {
+								st.eof = true
+								return .Err(EtcdError.LimitExceeded("watch stream buffer exceeds maxMessageBytes"))
+							}
+							if chunk.Len() > 0 {
+								st.dataBuf.AppendSlice(chunk.AsSlice())
+							}
+							if endStream {
+								st.eof = true
+							}
+						}
+						.RstStream(sid, code) => {
+							if sid != st.streamId { continue }
+							st.eof = true
+							match code {
+								.Cancel => return .Ok(.None)
+								.NoError => return .Ok(.None)
+								_ => return .Err(EtcdError.Network("watch stream reset: " + code.Name()))
+							}
+						}
+						.GoAway(_, code, dbg) => {
+							st.eof = true
+							match code {
+								.NoError => return .Ok(.None)
+								_ => return .Err(EtcdError.Network("watch GOAWAY(" + code.Name() + "): " + dbg))
+							}
+						}
+					}
+				}
+				.Err(h2Err) => {
+					if st.closed { return .Ok(.None) }
+					match h2Err {
+						.UnexpectedEof => {
+							st.eof = true
+							return .Ok(.None)
+						}
+						.IoError(msg) => {
+							if IsTimeoutMessage(msg) {
+								return .Err(EtcdError.Timeout("watch NextEvent timed out"))
+							}
+							st.eof = true
+							return .Err(EtcdError.Network(msg))
+						}
+						_ => {
+							st.eof = true
+							return .Err(MapH2Err(h2Err, false))
+						}
+					}
+				}
+			}
+		}
+		.Ok(.None)
+	}
+
+	/// Cancels the Watch stream by sending HTTP/2 `RST_STREAM(CANCEL)` and closing its `H2Conn` (idempotent).
+	pub fun Cancel(self) {
+		let st = self.state
+		if st.closed { return }
+		st.closed = true
+		st.eof = true
+		_ = st.conn.SendRstStream(st.streamId, .Cancel)
+		_ = st.conn.SendGoAway(0u32, .NoError, "")
+		st.conn.Close()
+	}
+
+	/// Closes the Watch stream (alias for `Cancel()`, idempotent).
+	pub fun Close(self) {
+		self.Cancel()
+	}
+}

@@ -1,0 +1,225 @@
+//! Atomic distributed mutex (`EtcdMutex`) built on etcd v3 Lease + `Txn` CAS.
+//!
+//! Acquisition ALWAYS executes an atomic `Txn` checking `create_revision(key) == 0`
+//! and putting `key` bound to a freshly granted lease in a single server-side transaction.
+//! Never uses non-atomic `Get` followed by `Put`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.time
+
+struct EtcdMutexState {
+	client: EtcdClient
+	key: String
+	ownerValue: String
+	ttlSeconds: I64
+	mu: Channel[Bool]
+	leaseId: I64
+	held: Bool
+}
+
+/// Distributed mutual exclusion lock backed by an etcd v3 Lease and atomic `Txn` CAS.
+pub struct EtcdMutex {
+	state: ^EtcdMutexState
+}
+
+def EtcdMutex {
+	/// Creates an `EtcdMutex` guarding `key` with lease TTL `ttlSeconds` (`> 0`).
+	pub fun New(client: EtcdClient, key: String, ttlSeconds: I64) -> EtcdMutex ! EtcdError {
+		EtcdMutex.NewWithOwner(client, key, "locked", ttlSeconds)
+	}
+
+	/// Creates an `EtcdMutex` guarding `key` with a custom `ownerValue` payload and `ttlSeconds` (`> 0`).
+	pub fun NewWithOwner(client: EtcdClient, key: String, ownerValue: String, ttlSeconds: I64) -> EtcdMutex ! EtcdError {
+		if key.Len() == 0 {
+			return .Err(EtcdError.InvalidConfig("mutex key must not be empty"))
+		}
+		if ttlSeconds <= 0 {
+			return .Err(EtcdError.InvalidConfig("mutex ttlSeconds must be > 0"))
+		}
+		let mu = Channel[Bool].New(1)
+		_ = mu.TrySend(true)
+		let st = box EtcdMutexState{
+			client: client
+			key: key
+			ownerValue: ownerValue
+			ttlSeconds: ttlSeconds
+			mu: mu
+			leaseId: 0
+			held: false
+		}
+		.Ok(EtcdMutex{ state: st })
+	}
+
+	/// Returns the etcd key guarded by this mutex.
+	pub fun Key(self) -> String {
+		self.state.key
+	}
+
+	/// Returns the currently active lease ID (`0` when unlocked).
+	pub fun LeaseId(self) -> I64 {
+		let mu = self.state.mu
+		AcquireLock(mu)
+		let id = self.state.leaseId
+		ReleaseLock(mu)
+		id
+	}
+
+	/// Returns `true` if this handle currently holds the lock.
+	pub fun IsHeld(self) -> Bool {
+		let mu = self.state.mu
+		AcquireLock(mu)
+		let h = self.state.held
+		ReleaseLock(mu)
+		h
+	}
+
+	fun TryLockWithRevision(self) -> struct(Bool, I64) ! EtcdError {
+		let mu = self.state.mu
+		AcquireLock(mu)
+		let alreadyHeld = self.state.held
+		ReleaseLock(mu)
+		if alreadyHeld {
+			return .Err(EtcdError.LockHeld("mutex already held by this handle: " + self.state.key))
+		}
+
+		let lease = try self.state.client.GrantLease(self.state.ttlSeconds)
+		if lease.id <= 0 {
+			return .Err(EtcdError.RpcError("server returned invalid lease id", 13))
+		}
+
+		let keyBytes = StrToBytes(self.state.key)
+		let valBytes = StrToBytes(self.state.ownerValue)
+		var putOpts = PutOptions.Default()
+		putOpts.lease = lease.id
+
+		// Atomic CAS: acquire iff key does not exist (`create_revision == 0`).
+		let txnReq = TxnRequest{
+			compare: [TxnCompare.CreateRevision(keyBytes, .Equal, 0)]
+			success: [.Put(keyBytes, valBytes, putOpts)]
+			failure: [.Range(keyBytes, RangeOptions.Default())]
+		}
+		let txnResp = match self.state.client.Txn(txnReq) {
+			.Ok(r) => r
+			.Err(e) => {
+				_ = self.state.client.RevokeLease(lease.id)
+				return .Err(e)
+			}
+		}
+
+		if txnResp.succeeded {
+			AcquireLock(mu)
+			self.state.leaseId = lease.id
+			self.state.held = true
+			ReleaseLock(mu)
+			return .Ok(.(true, txnResp.header.revision))
+		}
+
+		// Contention: revoke unused lease so we never leak leases on failed CAS.
+		_ = self.state.client.RevokeLease(lease.id)
+		.Ok(.(false, txnResp.header.revision))
+	}
+
+	/// Attempts a single non-blocking atomic Lease + `Txn` CAS lock acquisition.
+	///
+	/// Returns `.Ok(.())` if acquired, or `.Err(EtcdError{ kind: .LockHeld, ... })` if another holder owns the key.
+	pub fun TryLock(self) -> Unit ! EtcdError {
+		let res = try self.TryLockWithRevision()
+		if res.0 { return .Ok(.()) }
+		.Err(EtcdError.LockHeld("lock already held: " + self.state.key))
+	}
+
+	/// Acquires the lock, waiting up to `timeoutMs` milliseconds (`0` = wait indefinitely) via incremental Watch.
+	pub fun Lock(self, timeoutMs: I64) -> Unit ! EtcdError {
+		let start = time.Instant.Now()
+		for {
+			let attempt = try self.TryLockWithRevision()
+			if attempt.0 { return .Ok(.()) }
+			var waitMs: I64 = 100
+			if timeoutMs > 0 {
+				let rem = timeoutMs - start.Elapsed().AsMillis()
+				if rem <= 0 {
+					return .Err(EtcdError.Timeout("mutex Lock timed out: " + self.state.key))
+				}
+				if rem < waitMs {
+					waitMs = rem
+				}
+			}
+
+			// Watch from `revision + 1` so an Unlock between TryLock and Watch is never missed.
+			var wOpts = WatchOptions.Default()
+			if attempt.1 > 0 {
+				wOpts.startRevision = attempt.1 + 1
+			}
+			match self.state.client.Watch(self.state.key, wOpts) {
+				.Ok(stream) => {
+					for {
+						var stepWait = waitMs
+						if timeoutMs > 0 {
+							let rem2 = timeoutMs - start.Elapsed().AsMillis()
+							if rem2 <= 0 {
+								stream.Cancel()
+								return .Err(EtcdError.Timeout("mutex Lock timed out: " + self.state.key))
+							}
+							if rem2 < stepWait {
+								stepWait = rem2
+							}
+						}
+						// Enforce >= 50ms socket timeout floor on Windows Winsock when budget allows.
+						let effWait = if stepWait < 50 && (timeoutMs == 0 || timeoutMs - start.Elapsed().AsMillis() >= 50) { 50 } else { stepWait }
+						match stream.NextEvent(effWait) {
+							.Ok(evOpt) => {
+								match evOpt {
+									.Some(ev) => {
+										if ev.eventType == .Delete { break }
+									}
+									.None => break
+								}
+							}
+							.Err(e) => {
+								if e.kind == .Timeout { break }
+								stream.Cancel()
+								return .Err(e)
+							}
+						}
+					}
+					stream.Cancel()
+				}
+				.Err(_) => {
+					let sleepMs = if waitMs > 25 { 25 } else { waitMs }
+					time.SleepMillis(sleepMs)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Releases the lock by deleting the lock key and revoking the attached lease (idempotent when unlocked).
+	pub fun Unlock(self) -> Unit ! EtcdError {
+		let mu = self.state.mu
+		AcquireLock(mu)
+		let wasHeld = self.state.held
+		let leaseId = self.state.leaseId
+		self.state.held = false
+		self.state.leaseId = 0
+		ReleaseLock(mu)
+
+		if !wasHeld { return .Ok(.()) }
+
+		var firstErr: ?EtcdError = .None
+		if let .Err(e) = self.state.client.Delete(self.state.key) {
+			firstErr = .Some(e)
+		}
+		if leaseId > 0 {
+			if let .Err(e) = self.state.client.RevokeLease(leaseId) {
+				if firstErr == .None {
+					firstErr = .Some(e)
+				}
+			}
+		}
+		match firstErr {
+			.Some(e) => .Err(e)
+			.None => .Ok(.())
+		}
+	}
+}

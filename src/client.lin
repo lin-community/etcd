@@ -1,0 +1,298 @@
+//! Pure-Lin etcd v3 client (`EtcdClient`) over HTTP/2 + gRPC (`h2c` and verified TLS 1.3).
+//!
+//! - `Range` / `Put` / `DeleteRange` / `Txn` / `LeaseGrant` / `LeaseRevoke` use `GrpcClient.Unary`.
+//! - `KeepAliveOnce` uses `GrpcClient.ClientStream`.
+//! - `Watch` opens a dedicated `WatchStream` directly on `H2Conn` outside the client lock (P8).
+
+@file:When(BuildTarget.HAS_NET)
+
+import grpc
+
+fun AcquireLock(mu: Channel[Bool]) {
+	_ = <-mu
+}
+
+fun ReleaseLock(mu: Channel[Bool]) {
+	_ = mu.TrySend(true)
+}
+
+fun MapGrpcError(err: grpc.GrpcError, tlsContext: Bool) -> EtcdError {
+	let code = err.status.Code()
+	let msg = err.message
+	match err.status {
+		.NotFound => EtcdError.NotFound(msg)
+		.DeadlineExceeded => EtcdError.Timeout(msg)
+		.ResourceExhausted => EtcdError.LimitExceeded(msg)
+		.Unavailable => {
+			if IsTimeoutMessage(msg) { return EtcdError.Timeout(msg) }
+			if tlsContext || IsTlsMessage(msg) { return EtcdError.Tls(msg) }
+			EtcdError.Network(msg)
+		}
+		_ => {
+			if IsTimeoutMessage(msg) { return EtcdError.Timeout(msg) }
+			EtcdError.RpcError(if msg.Len() > 0 { msg } else { err.status.Name() }, code)
+		}
+	}
+}
+
+fun BuildAuthMetadata(authToken: String) -> grpc.Metadata {
+	var md = grpc.Metadata.New()
+	if authToken.Len() > 0 {
+		md.Set("authorization", authToken)
+	}
+	md
+}
+
+struct EtcdClientState {
+	cfg: EtcdConfig
+	parsed: ParsedEndpoint
+	grpcClient: grpc.GrpcClient
+	closed: Bool
+	mu: Channel[Bool]
+}
+
+/// Thread-safe pure-Lin etcd v3 client supporting KV, Txn, Lease, and incremental Watch streams.
+pub struct EtcdClient {
+	state: ^EtcdClientState
+}
+
+def EtcdClient {
+	/// Validates `cfg` and connects to the configured etcd v3 endpoint over h2c or verified TLS 1.3.
+	pub fun Connect(cfg: EtcdConfig) -> EtcdClient ! EtcdError {
+		let parsed = try ValidateConfig(cfg)
+		var gOpts = grpc.GrpcClientOptions.Default()
+		gOpts.host = parsed.host
+		gOpts.port = parsed.port
+		gOpts.maxMessageSize = cfg.limits.maxMessageBytes
+		if cfg.timeoutMs > 0 {
+			gOpts.defaultTimeoutNs = cfg.timeoutMs * 1000000
+			gOpts.readTimeoutMs = cfg.timeoutMs
+			gOpts.writeTimeoutMs = cfg.timeoutMs
+		}
+		gOpts.connectTimeoutMs = if cfg.connectTimeoutMs > 0 { cfg.connectTimeoutMs } else { 5000 }
+		gOpts.tlsEnabled = parsed.tlsEnabled
+		gOpts.rootCaPem = cfg.rootCaPem
+		gOpts.serverName = cfg.serverName
+
+		let client = match grpc.GrpcClient.ConnectWithOptions(gOpts) {
+			.Ok(c) => c
+			.Err(ge) => return .Err(MapGrpcError(ge, parsed.tlsEnabled))
+		}
+		let mu = Channel[Bool].New(1)
+		_ = mu.TrySend(true)
+		let st = box EtcdClientState{
+			cfg: cfg
+			parsed: parsed
+			grpcClient: client
+			closed: false
+			mu: mu
+		}
+		.Ok(EtcdClient{ state: st })
+	}
+
+	/// Returns `true` if `Close()` has been called on this client.
+	pub fun IsClosed(self) -> Bool {
+		let mu = self.state.mu
+		AcquireLock(mu)
+		let closed = self.state.closed
+		ReleaseLock(mu)
+		closed
+	}
+
+	fun CallUnary(self, method: String, reqBytes: List[U8]) -> List[U8] ! EtcdError {
+		let limits = self.state.cfg.limits
+		try CheckMsgSize(reqBytes.Len(), limits, method + " request")
+
+		let mu = self.state.mu
+		AcquireLock(mu)
+		if self.state.closed {
+			ReleaseLock(mu)
+			return .Err(EtcdError.Network("etcd client is closed"))
+		}
+		let md = BuildAuthMetadata(self.state.cfg.authToken)
+		let res = self.state.grpcClient.Unary(method, reqBytes, md)
+		ReleaseLock(mu)
+
+		match res {
+			.Ok(resp) => {
+				try CheckMsgSize(resp.payload.Len(), limits, method + " response")
+				.Ok(resp.payload)
+			}
+			.Err(ge) => .Err(MapGrpcError(ge, false))
+		}
+	}
+
+	fun CallClientStreamSingle(self, method: String, reqBytes: List[U8]) -> List[U8] ! EtcdError {
+		let limits = self.state.cfg.limits
+		try CheckMsgSize(reqBytes.Len(), limits, method + " request")
+
+		let mu = self.state.mu
+		AcquireLock(mu)
+		if self.state.closed {
+			ReleaseLock(mu)
+			return .Err(EtcdError.Network("etcd client is closed"))
+		}
+		let md = BuildAuthMetadata(self.state.cfg.authToken)
+		let res = self.state.grpcClient.ClientStream(method, [reqBytes], md)
+		ReleaseLock(mu)
+
+		match res {
+			.Ok(resp) => {
+				try CheckMsgSize(resp.payload.Len(), limits, method + " response")
+				.Ok(resp.payload)
+			}
+			.Err(ge) => .Err(MapGrpcError(ge, false))
+		}
+	}
+
+	// ========================================================================
+	// KV Operations
+	// ========================================================================
+
+	/// Puts a UTF-8 `key` and `value` into etcd.
+	pub fun Put(self, key: String, value: String) -> PutResponse ! EtcdError {
+		self.PutBytes(StrToBytes(key), StrToBytes(value), PutOptions.Default())
+	}
+
+	/// Puts a UTF-8 `key` and `value` attached to `leaseId`.
+	pub fun PutWithLease(self, key: String, value: String, leaseId: I64) -> PutResponse ! EtcdError {
+		var opts = PutOptions.Default()
+		opts.lease = leaseId
+		self.PutBytes(StrToBytes(key), StrToBytes(value), opts)
+	}
+
+	/// Puts raw byte `key` and `value` with full `PutOptions`.
+	pub fun PutBytes(self, key: List[U8], value: List[U8], opts: PutOptions) -> PutResponse ! EtcdError {
+		let reqBytes = EncodePutRequest(key, value, opts)
+		let respBytes = try self.CallUnary(METHOD_KV_PUT, reqBytes)
+		DecodePutResponse(respBytes, self.state.cfg.limits)
+	}
+
+	/// Fetches a single UTF-8 key, returning `.Some(kv)` if present or `.None` if absent.
+	pub fun Get(self, key: String) -> ?KvPair ! EtcdError {
+		let resp = try self.Range(StrToBytes(key), RangeOptions.Default())
+		if resp.kvs.Len() == 0 { return .Ok(.None) }
+		.Ok(.Some(resp.kvs[0]))
+	}
+
+	/// Executes a raw `KV.Range` query with full `RangeOptions`.
+	pub fun Range(self, key: List[U8], opts: RangeOptions) -> RangeResponse ! EtcdError {
+		let reqBytes = EncodeRangeRequest(key, opts)
+		let respBytes = try self.CallUnary(METHOD_KV_RANGE, reqBytes)
+		DecodeRangeResponse(respBytes, self.state.cfg.limits)
+	}
+
+	/// Lists all key-value pairs sharing the UTF-8 `prefix` using `PrefixRangeEnd`.
+	pub fun PrefixRange(self, prefix: String) -> List[KvPair] ! EtcdError {
+		let resp = try self.PrefixRangeBytes(StrToBytes(prefix), 0)
+		.Ok(resp.kvs)
+	}
+
+	/// Lists key-value pairs sharing raw byte `prefix` with optional `limit` (`0` = unlimited).
+	pub fun PrefixRangeBytes(self, prefix: List[U8], limit: I64) -> RangeResponse ! EtcdError {
+		var opts = RangeOptions.Default()
+		opts.rangeEnd = PrefixRangeEnd(prefix)
+		opts.limit = limit
+		self.Range(prefix, opts)
+	}
+
+	/// Deletes a single UTF-8 key.
+	pub fun Delete(self, key: String) -> DeleteResponse ! EtcdError {
+		self.DeleteBytes(StrToBytes(key), [], false)
+	}
+
+	/// Deletes a key or key range `[key, rangeEnd)` with optional `prevKv` capture.
+	pub fun DeleteBytes(self, key: List[U8], rangeEnd: List[U8], prevKv: Bool) -> DeleteResponse ! EtcdError {
+		let reqBytes = EncodeDeleteRangeRequest(key, rangeEnd, prevKv)
+		let respBytes = try self.CallUnary(METHOD_KV_DELETE_RANGE, reqBytes)
+		DecodeDeleteRangeResponse(respBytes, self.state.cfg.limits)
+	}
+
+	/// Executes an atomic Compare-And-Swap transaction (`KV.Txn`).
+	pub fun Txn(self, req: TxnRequest) -> TxnResponse ! EtcdError {
+		let reqBytes = EncodeTxnRequest(req)
+		let respBytes = try self.CallUnary(METHOD_KV_TXN, reqBytes)
+		DecodeTxnResponse(respBytes, self.state.cfg.limits)
+	}
+
+	// ========================================================================
+	// Lease Operations
+	// ========================================================================
+
+	/// Grants a new lease with the requested `ttlSeconds` (`> 0`).
+	pub fun GrantLease(self, ttlSeconds: I64) -> LeaseGrantResponse ! EtcdError {
+		if ttlSeconds <= 0 {
+			return .Err(EtcdError.InvalidConfig("lease ttlSeconds must be > 0"))
+		}
+		let reqBytes = EncodeLeaseGrantRequest(ttlSeconds, 0)
+		let respBytes = try self.CallUnary(METHOD_LEASE_GRANT, reqBytes)
+		let resp = try DecodeLeaseGrantResponse(respBytes, self.state.cfg.limits)
+		if resp.error.Len() > 0 { return .Err(EtcdError.RpcError(resp.error, 2)) }
+		.Ok(resp)
+	}
+
+	/// Refreshes `leaseId` once via `GrpcClient.ClientStream` (`/etcdserverpb.Lease/LeaseKeepAlive`).
+	///
+	/// Returns `.Err(EtcdError{ kind: .LeaseExpired, ... })` when the server responds with `TTL <= 0`.
+	pub fun KeepAliveOnce(self, leaseId: I64) -> LeaseKeepAliveResponse ! EtcdError {
+		if leaseId <= 0 { return .Err(EtcdError.InvalidConfig("leaseId must be > 0")) }
+		let reqBytes = EncodeLeaseIdRequest(leaseId)
+		let respBytes = try self.CallClientStreamSingle(METHOD_LEASE_KEEP_ALIVE, reqBytes)
+		let resp = try DecodeLeaseKeepAliveResponse(respBytes, self.state.cfg.limits)
+		if resp.ttl <= 0 {
+			return .Err(EtcdError.LeaseExpired("lease " + leaseId.ToString() + " has expired"))
+		}
+		.Ok(resp)
+	}
+
+	/// Revokes `leaseId`, immediately expiring it and deleting all attached keys.
+	pub fun RevokeLease(self, leaseId: I64) -> LeaseRevokeResponse ! EtcdError {
+		if leaseId <= 0 { return .Err(EtcdError.InvalidConfig("leaseId must be > 0")) }
+		let reqBytes = EncodeLeaseIdRequest(leaseId)
+		let respBytes = try self.CallUnary(METHOD_LEASE_REVOKE, reqBytes)
+		DecodeLeaseRevokeResponse(respBytes, self.state.cfg.limits)
+	}
+
+	// ========================================================================
+	// Incremental Watch Stream (P8 Lock-Free)
+	// ========================================================================
+
+	/// Opens a long-lived incremental `WatchStream` for UTF-8 `key` (or prefix when `opts.prefix = true`).
+	///
+	/// Acquires the client lock only long enough to snapshot config/closed state, then dials
+	/// a dedicated HTTP/2 connection so blocking `WatchStream.NextEvent` never stalls concurrent RPCs.
+	pub fun Watch(self, key: String, opts: WatchOptions) -> WatchStream ! EtcdError {
+		self.WatchBytes(StrToBytes(key), opts)
+	}
+
+	/// Opens a long-lived incremental `WatchStream` for raw byte `key`.
+	pub fun WatchBytes(self, key: List[U8], opts: WatchOptions) -> WatchStream ! EtcdError {
+		let mu = self.state.mu
+		AcquireLock(mu)
+		let closed = self.state.closed
+		let cfg = self.state.cfg
+		let parsed = self.state.parsed
+		ReleaseLock(mu)
+
+		if closed { return .Err(EtcdError.Network("etcd client is closed")) }
+		OpenWatchStream(cfg, parsed, key, opts)
+	}
+
+	/// Convenience helper opening a prefix `WatchStream` on `prefix`.
+	pub fun WatchPrefix(self, prefix: String) -> WatchStream ! EtcdError {
+		var opts = WatchOptions.Default()
+		opts.prefix = true
+		self.Watch(prefix, opts)
+	}
+
+	/// Gracefully closes the underlying gRPC/HTTP/2 connection (idempotent).
+	pub fun Close(self) {
+		let mu = self.state.mu
+		AcquireLock(mu)
+		if !self.state.closed {
+			self.state.closed = true
+			self.state.grpcClient.Close()
+		}
+		ReleaseLock(mu)
+	}
+}

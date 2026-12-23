@@ -1,0 +1,13 @@
+[package]
+name = "etcd"
+version = "0.1.0"
+entry = "src"
+lin = ">=0.20.0"
+description = "Pure-Lin etcd v3 client over gRPC/HTTP2: KV (Range/Put/Delete/Txn), Lease (Grant/KeepAliveOnce/Revoke), incremental WatchStream, and atomic Lease+Txn CAS distributed Mutex."
+description_zh = "纯 Lin etcd v3 gRPC/HTTP2 客户端：KV（Range/Put/Delete/Txn）、Lease 租约、长连增量 WatchStream 及基于 Lease+Txn CAS 的分布式原子锁。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/grpc" = ">=0.1.5"
+"lin-community/protobuf" = ">=0.1.5"
+"lin-community/tls" = ">=0.2.1"

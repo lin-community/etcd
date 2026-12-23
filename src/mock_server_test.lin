@@ -1,0 +1,788 @@
+//! Loopback mock etcd v3 gRPC/HTTP2 server for deterministic E2E, Watch, Mutex, TLS, and `--race` testing.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import grpc
+import std.time
+import tls
+
+struct MockWatcher {
+	id: I64
+	key: List[U8]
+	rangeEnd: List[U8]
+	prevKv: Bool
+	ch: Channel[WatchEvent]
+}
+
+struct MockEtcdState {
+	mu: Channel[Bool]
+	stopped: Bool
+	requiredAuth: String
+	revision: I64
+	nextLeaseId: I64
+	nextWatchId: I64
+	kv: Map[String, KvPair]
+	leases: Map[I64, I64]
+	history: List[WatchEvent]
+	watchers: List[MockWatcher]
+}
+
+struct MockEtcdServer {
+	h2: grpc.H2Server
+	state: ^MockEtcdState
+	certPem: String
+	port: I64
+}
+
+fun MockCompareBytes(a: List[U8], b: List[U8]) -> I64 {
+	let n = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	var i: I64 = 0
+	for i < n {
+		if a[i] < b[i] { return -1 }
+		if a[i] > b[i] { return 1 }
+		i += 1
+	}
+	if a.Len() < b.Len() { return -1 }
+	if a.Len() > b.Len() { return 1 }
+	0
+}
+
+fun MockKeyInRange(k: List[U8], start: List[U8], rangeEnd: List[U8]) -> Bool {
+	if rangeEnd.Len() == 0 { return MockCompareBytes(k, start) == 0 }
+	let cmpStart = MockCompareBytes(k, start)
+	if cmpStart < 0 { return false }
+	// etcd sentinel: rangeEnd == [0x00] means unbounded upper end.
+	if rangeEnd.Len() == 1 && rangeEnd[0] == 0u8 { return true }
+	MockCompareBytes(k, rangeEnd) < 0
+}
+
+fun MockMakeHeader(rev: I64) -> ResponseHeader {
+	ResponseHeader{
+		clusterId: 1001u64
+		memberId: 2002u64
+		revision: rev
+		raftTerm: 3u64
+	}
+}
+
+fun MockCopyBytes(src: List[U8]) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		out.AppendSlice(src.AsSlice())
+	}
+	out
+}
+
+fun MockNotifyWatchersLocked(st: ^MockEtcdState, ev: WatchEvent) {
+	st.history.Push(ev)
+	var i: I64 = 0
+	for i < st.watchers.Len() {
+		let w = st.watchers[i]
+		if MockKeyInRange(ev.kv.key, w.key, w.rangeEnd) {
+			var outEv = ev
+			outEv.watchId = w.id
+			if !w.prevKv {
+				outEv.prevKv = .None
+			}
+			_ = w.ch.TrySend(outEv)
+		}
+		i += 1
+	}
+}
+
+fun MockEvalRangeLocked(st: ^MockEtcdState, key: List[U8], opts: RangeOptions) -> RangeResponse {
+	let matched: List[KvPair] = []
+	for _, kv in st.kv {
+		if MockKeyInRange(kv.key, key, opts.rangeEnd) {
+			matched.Push(kv)
+		}
+	}
+	// Deterministic lexicographical key sort (insertion sort for test sizes).
+	var i: I64 = 1
+	for i < matched.Len() {
+		let cur = matched[i]
+		var j = i - 1
+		for j >= 0 && MockCompareBytes(matched[j].key, cur.key) > 0 {
+			matched.Set(j + 1, matched[j])
+			j -= 1
+		}
+		matched.Set(j + 1, cur)
+		i += 1
+	}
+
+	let totalCount = matched.Len()
+	var more = false
+	let outKvs: List[KvPair] = []
+	if !opts.countOnly {
+		var take = totalCount
+		if opts.limit > 0 && opts.limit < take {
+			take = opts.limit
+			more = true
+		}
+		var k: I64 = 0
+		for k < take {
+			var item = matched[k]
+			if opts.keysOnly {
+				item.value = []
+			}
+			outKvs.Push(item)
+			k += 1
+		}
+	}
+	RangeResponse{
+		header: MockMakeHeader(st.revision)
+		kvs: outKvs
+		more: more
+		count: totalCount
+	}
+}
+
+fun MockEvalPutLocked(st: ^MockEtcdState, key: List[U8], value: List[U8], opts: PutOptions) -> PutResponse ! grpc.GrpcError {
+	if opts.lease != 0 && !st.leases.Has(opts.lease) {
+		return .Err(grpc.GrpcError.NotFound("etcdserver: requested lease not found"))
+	}
+	st.revision += 1
+	let rev = st.revision
+	let ks = BytesToStr(key)
+	let existing = st.kv.Get(ks)
+	var prevOpt: ?KvPair = .None
+	var createRev = rev
+	var version: I64 = 1
+	var finalVal = MockCopyBytes(value)
+	var finalLease = opts.lease
+	if let .Some(old) = existing {
+		prevOpt = .Some(old)
+		createRev = old.createRevision
+		version = old.version + 1
+		if opts.ignoreValue {
+			finalVal = old.value
+		}
+		if opts.ignoreLease {
+			finalLease = old.lease
+		}
+	}
+	let newKv = KvPair{
+		key: MockCopyBytes(key)
+		value: finalVal
+		createRevision: createRev
+		modRevision: rev
+		version: version
+		lease: finalLease
+	}
+	st.kv.Set(ks, newKv)
+	let hdr = MockMakeHeader(rev)
+	let ev = WatchEvent{
+		eventType: .Put
+		kv: newKv
+		prevKv: prevOpt
+		watchId: 0
+		header: hdr
+	}
+	MockNotifyWatchersLocked(st, ev)
+	.Ok(PutResponse{ header: hdr; prevKv: if opts.prevKv { prevOpt } else { .None } })
+}
+
+fun MockEvalDeleteLocked(st: ^MockEtcdState, key: List[U8], rangeEnd: List[U8], prevKv: Bool) -> DeleteResponse {
+	let toDel: List[KvPair] = []
+	for _, kv in st.kv {
+		if MockKeyInRange(kv.key, key, rangeEnd) {
+			toDel.Push(kv)
+		}
+	}
+	if toDel.Len() > 0 {
+		st.revision += 1
+	}
+	let rev = st.revision
+	let hdr = MockMakeHeader(rev)
+	let prevOut: List[KvPair] = []
+	var i: I64 = 0
+	for i < toDel.Len() {
+		let old = toDel[i]
+		_ = st.kv.Delete(BytesToStr(old.key))
+		if prevKv {
+			prevOut.Push(old)
+		}
+		let delKv = KvPair{
+			key: MockCopyBytes(old.key)
+			value: []
+			createRevision: 0
+			modRevision: rev
+			version: 0
+			lease: 0
+		}
+		let ev = WatchEvent{
+			eventType: .Delete
+			kv: delKv
+			prevKv: .Some(old)
+			watchId: 0
+			header: hdr
+		}
+		MockNotifyWatchersLocked(st, ev)
+		i += 1
+	}
+	DeleteResponse{ header: hdr; deleted: toDel.Len(); prevKvs: prevOut }
+}
+
+fun MockEvalCompareInt(actual: I64, op: CompareResult, expected: I64) -> Bool {
+	match op {
+		.Equal => actual == expected
+		.Greater => actual > expected
+		.Less => actual < expected
+		.NotEqual => actual != expected
+	}
+}
+
+fun MockEvalCompareLocked(st: ^MockEtcdState, cmp: TxnCompare) -> Bool {
+	let ks = BytesToStr(cmp.key)
+	let cur = st.kv.Get(ks)
+	match cmp.target {
+		.CreateRevision => {
+			let v = match cur {
+				.Some(kv) => kv.createRevision
+				.None => 0
+			}
+			MockEvalCompareInt(v, cmp.result, cmp.intTarget)
+		}
+		.ModRevision => {
+			let v = match cur {
+				.Some(kv) => kv.modRevision
+				.None => 0
+			}
+			MockEvalCompareInt(v, cmp.result, cmp.intTarget)
+		}
+		.Version => {
+			let v = match cur {
+				.Some(kv) => kv.version
+				.None => 0
+			}
+			MockEvalCompareInt(v, cmp.result, cmp.intTarget)
+		}
+		.Lease => {
+			let v = match cur {
+				.Some(kv) => kv.lease
+				.None => 0
+			}
+			MockEvalCompareInt(v, cmp.result, cmp.intTarget)
+		}
+		.Value => {
+			let actual: List[U8] = match cur {
+				.Some(kv) => kv.value
+				.None => []
+			}
+			let c = MockCompareBytes(actual, cmp.valueTarget)
+			match cmp.result {
+				.Equal => c == 0
+				.Greater => c > 0
+				.Less => c < 0
+				.NotEqual => c != 0
+			}
+		}
+	}
+}
+
+fun MockHandleUnaryRpc(st: ^MockEtcdState, req: grpc.GrpcRequest) -> grpc.GrpcResponse {
+	let limits = EtcdLimits.Default()
+	let mu = st.mu
+	AcquireLock(mu)
+
+	if st.requiredAuth.Len() > 0 {
+		let gotAuth = match req.metadata.Get("authorization") {
+			.Some(v) => v
+			.None => ""
+		}
+		if gotAuth != st.requiredAuth {
+			ReleaseLock(mu)
+			return grpc.GrpcResponse.Error(.Unauthenticated, "invalid or missing authorization token")
+		}
+	}
+
+	if req.path == METHOD_KV_RANGE {
+		let res = match DecodeRangeRequest(req.payload, limits) {
+			.Ok(pair) => {
+				let resp = MockEvalRangeLocked(st, pair.0, pair.1)
+				grpc.GrpcResponse.Ok(EncodeRangeResponse(resp))
+			}
+			.Err(e) => grpc.GrpcResponse.Error(.InvalidArgument, e.message)
+		}
+		ReleaseLock(mu)
+		return res
+	}
+	if req.path == METHOD_KV_PUT {
+		let res = match DecodePutRequest(req.payload, limits) {
+			.Ok(triple) => {
+				match MockEvalPutLocked(st, triple.0, triple.1, triple.2) {
+					.Ok(resp) => grpc.GrpcResponse.Ok(EncodePutResponse(resp))
+					.Err(ge) => grpc.GrpcResponse.Error(ge.status, ge.message)
+				}
+			}
+			.Err(e) => grpc.GrpcResponse.Error(.InvalidArgument, e.message)
+		}
+		ReleaseLock(mu)
+		return res
+	}
+	if req.path == METHOD_KV_DELETE_RANGE {
+		let res = match DecodeDeleteRangeRequest(req.payload, limits) {
+			.Ok(triple) => {
+				let resp = MockEvalDeleteLocked(st, triple.0, triple.1, triple.2)
+				grpc.GrpcResponse.Ok(EncodeDeleteRangeResponse(resp))
+			}
+			.Err(e) => grpc.GrpcResponse.Error(.InvalidArgument, e.message)
+		}
+		ReleaseLock(mu)
+		return res
+	}
+	if req.path == METHOD_KV_TXN {
+		let res = match DecodeTxnRequest(req.payload, limits) {
+			.Ok(txnReq) => {
+				var ok = true
+				var i: I64 = 0
+				for i < txnReq.compare.Len() {
+					if !MockEvalCompareLocked(st, txnReq.compare[i]) {
+						ok = false
+						break
+					}
+					i += 1
+				}
+				let ops = if ok { txnReq.success } else { txnReq.failure }
+				let opResps: List[TxnOpResponse] = []
+				var errOpt: ?grpc.GrpcError = .None
+				var j: I64 = 0
+				for j < ops.Len() {
+					match ops[j] {
+						.Range(k, rOpts) => opResps.Push(.Range(MockEvalRangeLocked(st, k, rOpts)))
+						.Put(k, v, pOpts) => {
+							match MockEvalPutLocked(st, k, v, pOpts) {
+								.Ok(pr) => opResps.Push(.Put(pr))
+								.Err(ge) => {
+									errOpt = .Some(ge)
+									break
+								}
+							}
+						}
+						.Delete(k, rEnd, prev) => opResps.Push(.Delete(MockEvalDeleteLocked(st, k, rEnd, prev)))
+					}
+					j += 1
+				}
+				match errOpt {
+					.Some(ge) => grpc.GrpcResponse.Error(ge.status, ge.message)
+					.None => {
+						let txnResp = TxnResponse{
+							header: MockMakeHeader(st.revision)
+							succeeded: ok
+							responses: opResps
+						}
+						grpc.GrpcResponse.Ok(EncodeTxnResponse(txnResp))
+					}
+				}
+			}
+			.Err(e) => grpc.GrpcResponse.Error(.InvalidArgument, e.message)
+		}
+		ReleaseLock(mu)
+		return res
+	}
+	if req.path == METHOD_LEASE_GRANT {
+		let res = match DecodeLeaseGrantRequest(req.payload, limits) {
+			.Ok(pair) => {
+				let ttl = pair.0
+				let id = if pair.1 > 0 {
+					pair.1
+				} else {
+					let next = st.nextLeaseId
+					st.nextLeaseId += 1
+					next
+				}
+				st.leases.Set(id, ttl)
+				let resp = LeaseGrantResponse{
+					header: MockMakeHeader(st.revision)
+					id: id
+					ttl: ttl
+					error: ""
+				}
+				grpc.GrpcResponse.Ok(EncodeLeaseGrantResponse(resp))
+			}
+			.Err(e) => grpc.GrpcResponse.Error(.InvalidArgument, e.message)
+		}
+		ReleaseLock(mu)
+		return res
+	}
+	if req.path == METHOD_LEASE_REVOKE {
+		let res = match DecodeLeaseIdRequest(req.payload, limits) {
+			.Ok(leaseId) => {
+				if !st.leases.Has(leaseId) {
+					grpc.GrpcResponse.Error(.NotFound, "etcdserver: requested lease not found")
+				} else {
+					_ = st.leases.Delete(leaseId)
+					// Delete all keys attached to the revoked lease.
+					let boundKeys: List[List[U8]] = []
+					for _, kv in st.kv {
+						if kv.lease == leaseId {
+							boundKeys.Push(kv.key)
+						}
+					}
+					var k: I64 = 0
+					for k < boundKeys.Len() {
+						_ = MockEvalDeleteLocked(st, boundKeys[k], [], false)
+						k += 1
+					}
+					let resp = LeaseRevokeResponse{ header: MockMakeHeader(st.revision) }
+					grpc.GrpcResponse.Ok(EncodeLeaseRevokeResponse(resp))
+				}
+			}
+			.Err(e) => grpc.GrpcResponse.Error(.InvalidArgument, e.message)
+		}
+		ReleaseLock(mu)
+		return res
+	}
+	if req.path == METHOD_LEASE_KEEP_ALIVE {
+		let res = match DecodeLeaseIdRequest(req.payload, limits) {
+			.Ok(leaseId) => {
+				let ttl = st.leases.GetOr(leaseId, 0)
+				let resp = LeaseKeepAliveResponse{ header: MockMakeHeader(st.revision); id: leaseId; ttl: ttl }
+				grpc.GrpcResponse.Ok(EncodeLeaseKeepAliveResponse(resp))
+			}
+			.Err(e) => grpc.GrpcResponse.Error(.InvalidArgument, e.message)
+		}
+		ReleaseLock(mu)
+		return res
+	}
+
+	ReleaseLock(mu)
+	grpc.GrpcResponse.Error(.Unimplemented, "unknown method: " + req.path)
+}
+
+fun MockRemoveWatcher(st: ^MockEtcdState, watchId: I64) {
+	let mu = st.mu
+	AcquireLock(mu)
+	let kept: List[MockWatcher] = []
+	var i: I64 = 0
+	for i < st.watchers.Len() {
+		if st.watchers[i].id != watchId {
+			kept.Push(st.watchers[i])
+		}
+		i += 1
+	}
+	st.watchers = kept
+	ReleaseLock(mu)
+}
+
+fun MockServeWatchStream(var conn: grpc.H2Conn, st: ^MockEtcdState, sid: U32, hdrs: List[grpc.HpackHeader], initBody: List[U8]) {
+	let md = grpc.Metadata.FromHpackHeaders(hdrs)
+	let mu = st.mu
+	AcquireLock(mu)
+	let reqAuth = st.requiredAuth
+	ReleaseLock(mu)
+	if reqAuth.Len() > 0 {
+		let got = match md.Get("authorization") {
+			.Some(v) => v
+			.None => ""
+		}
+		if got != reqAuth {
+			let errResp = grpc.GrpcResponseToH2(grpc.GrpcResponse.Error(.Unauthenticated, "invalid authorization"))
+			_ = conn.SendResponse(sid, errResp)
+			conn.Close()
+			return
+		}
+	}
+
+	// Read DATA until we have the full 5-byte length-prefixed WatchCreateRequest frame.
+	var buf = MockCopyBytes(initBody)
+	for buf.Len() < 5 || buf.Len() < 5 + ReadBeU32(buf, 1) {
+		match conn.ReadEvent() {
+			.Ok(ev) => {
+				match ev {
+					.Data(esid, chunk, _) => {
+						if esid == sid && chunk.Len() > 0 {
+							buf.AppendSlice(chunk.AsSlice())
+						}
+					}
+					.RstStream(_, _) => {
+						conn.Close()
+						return
+					}
+					.GoAway(_, _, _) => {
+						conn.Close()
+						return
+					}
+					.Headers(_, _, _) => {}
+				}
+			}
+			.Err(_) => {
+				conn.Close()
+				return
+			}
+		}
+	}
+
+	let limits = EtcdLimits.Default()
+	let frame = match grpc.DecodeGrpcFrame(buf, limits.maxMessageBytes) {
+		.Ok(pair) => pair.0
+		.Err(_) => {
+			conn.Close()
+			return
+		}
+	}
+	let watchCreate = match DecodeWatchCreateRequest(frame.data, limits) {
+		.Ok(wc) => wc
+		.Err(_) => {
+			conn.Close()
+			return
+		}
+	}
+
+	// Register watcher and snapshot any history events >= startRevision.
+	let ch = Channel[WatchEvent].New(64)
+	let replay: List[WatchEvent] = []
+	AcquireLock(mu)
+	let wid = st.nextWatchId
+	st.nextWatchId += 1
+	let curRev = st.revision
+	if watchCreate.startRevision > 0 {
+		var hi: I64 = 0
+		for hi < st.history.Len() {
+			let hev = st.history[hi]
+			if hev.header.revision >= watchCreate.startRevision && MockKeyInRange(hev.kv.key, watchCreate.key, watchCreate.rangeEnd) {
+				var copyEv = hev
+				copyEv.watchId = wid
+				if !watchCreate.prevKv {
+					copyEv.prevKv = .None
+				}
+				replay.Push(copyEv)
+			}
+			hi += 1
+		}
+	}
+	st.watchers.Push(MockWatcher{
+		id: wid
+		key: watchCreate.key
+		rangeEnd: watchCreate.rangeEnd
+		prevKv: watchCreate.prevKv
+		ch: ch
+	})
+	ReleaseLock(mu)
+
+	// Send initial response HEADERS (endStream=false).
+	let respHdrs: List[grpc.HpackHeader] = [grpc.HpackHeader.New(":status", "200"), grpc.HpackHeader.New("content-type", grpc.GRPC_CONTENT_TYPE)]
+	if let .Err(_) = conn.SendHeaders(sid, respHdrs, false) {
+		MockRemoveWatcher(st, wid)
+		conn.Close()
+		return
+	}
+
+	// Send `created = true` ack frame (0 events).
+	let ack = DecodedWatchResponse{
+		header: MockMakeHeader(curRev)
+		watchId: wid
+		created: true
+		canceled: false
+		compactRevision: 0
+		cancelReason: ""
+		events: []
+	}
+	if let .Err(_) = conn.SendData(sid, grpc.EncodeGrpcMessage(EncodeWatchResponse(ack)), false) {
+		MockRemoveWatcher(st, wid)
+		conn.Close()
+		return
+	}
+
+	// Deliver replayed historical events if requested via startRevision.
+	if replay.Len() > 0 {
+		let rResp = DecodedWatchResponse{
+			header: replay[replay.Len() - 1].header
+			watchId: wid
+			created: false
+			canceled: false
+			compactRevision: 0
+			cancelReason: ""
+			events: replay
+		}
+		if let .Err(_) = conn.SendData(sid, grpc.EncodeGrpcMessage(EncodeWatchResponse(rResp)), false) {
+			MockRemoveWatcher(st, wid)
+			conn.Close()
+			return
+		}
+	}
+
+	// Push live events incrementally without ever sending END_STREAM until stopped/disconnected.
+	for {
+		match ch.RecvTimeout(time.Duration.FromMillis(50)) {
+			.Ok(ev) => {
+				let wr = DecodedWatchResponse{
+					header: ev.header
+					watchId: wid
+					created: false
+					canceled: false
+					compactRevision: 0
+					cancelReason: ""
+					events: [ev]
+				}
+				if let .Err(_) = conn.SendData(sid, grpc.EncodeGrpcMessage(EncodeWatchResponse(wr)), false) {
+					break
+				}
+			}
+			.Empty => {
+				AcquireLock(mu)
+				let stop = st.stopped
+				ReleaseLock(mu)
+				if stop { break }
+			}
+			.Closed => break
+		}
+	}
+	MockRemoveWatcher(st, wid)
+	conn.Close()
+}
+
+struct MockPendingReq {
+	headers: List[grpc.HpackHeader]
+	body: List[U8]
+}
+
+fun MockFindHeader(hdrs: List[grpc.HpackHeader], name: String) -> String {
+	var i: I64 = 0
+	for i < hdrs.Len() {
+		if hdrs[i].name == name { return hdrs[i].value }
+		i += 1
+	}
+	""
+}
+
+fun MockServeConn(var conn: grpc.H2Conn, st: ^MockEtcdState) {
+	let pending: Map[U32, MockPendingReq] = [:]
+	for {
+		match conn.ReadEvent() {
+			.Ok(ev) => {
+				match ev {
+					.Headers(sid, hdrs, endStream) => {
+						let path = MockFindHeader(hdrs, ":path")
+						if path == METHOD_WATCH_WATCH {
+							MockServeWatchStream(var conn, st, sid, hdrs, [])
+							return
+						}
+						if endStream {
+							let h2Req = grpc.H2Request.FromParts(sid, hdrs, [], [])
+							let resp = match grpc.ParseGrpcRequestFromH2(h2Req, 4194304) {
+								.Ok(gr) => MockHandleUnaryRpc(st, gr)
+								.Err(ge) => grpc.GrpcResponse.Error(ge.status, ge.message)
+							}
+							if let .Err(_) = conn.SendResponse(sid, grpc.GrpcResponseToH2(resp)) {
+								conn.Close()
+								return
+							}
+						} else {
+							pending.Set(sid, MockPendingReq{ headers: hdrs; body: [] })
+						}
+					}
+					.Data(sid, chunk, endStream) => {
+						if let .Some(p0) = pending.Get(sid) {
+							var p = p0
+							if chunk.Len() > 0 {
+								p.body.AppendSlice(chunk.AsSlice())
+							}
+							if endStream {
+								_ = pending.Delete(sid)
+								let h2Req = grpc.H2Request.FromParts(sid, p.headers, p.body, [])
+								let resp = match grpc.ParseGrpcRequestFromH2(h2Req, 4194304) {
+									.Ok(gr) => MockHandleUnaryRpc(st, gr)
+									.Err(ge) => grpc.GrpcResponse.Error(ge.status, ge.message)
+								}
+								if let .Err(_) = conn.SendResponse(sid, grpc.GrpcResponseToH2(resp)) {
+									conn.Close()
+									return
+								}
+							} else {
+								pending.Set(sid, p)
+							}
+						}
+					}
+					.RstStream(sid, _) => {
+						_ = pending.Delete(sid)
+					}
+					.GoAway(_, _, _) => {
+						conn.Close()
+						return
+					}
+				}
+			}
+			.Err(_) => {
+				conn.Close()
+				return
+			}
+		}
+	}
+}
+
+fun StartMockEtcdServer(useTls: Bool, requiredAuth: String) -> MockEtcdServer ! String {
+	var certPem = ""
+	let h2Srv = if useTls {
+		let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+			.Ok(c) => c
+			.Err(e) => return .Err("tls self-signed failed: " + e)
+		}
+		certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+		match grpc.H2Server.BindTls("127.0.0.1", 0, srvCfg) {
+			.Ok(s) => s
+			.Err(e) => return .Err("h2 tls bind failed: " + e.Message())
+		}
+	} else {
+		match grpc.H2Server.Bind("127.0.0.1", 0) {
+			.Ok(s) => s
+			.Err(e) => return .Err("h2 bind failed: " + e.Message())
+		}
+	}
+	let port = h2Srv.Port()
+	let mu = Channel[Bool].New(1)
+	_ = mu.TrySend(true)
+	let st = box MockEtcdState{
+		mu: mu
+		stopped: false
+		requiredAuth: requiredAuth
+		revision: 1
+		nextLeaseId: 1000
+		nextWatchId: 1
+		kv: [:]
+		leases: [:]
+		history: []
+		watchers: []
+	}
+
+	_ = spawn {
+		for {
+			match h2Srv.AcceptConn() {
+				.Ok(accepted) => {
+					_ = spawn {
+						var c = accepted
+						MockServeConn(var c, st)
+					}
+				}
+				.Err(_) => {
+					AcquireLock(st.mu)
+					let stop = st.stopped
+					ReleaseLock(st.mu)
+					if stop { break }
+					continue
+				}
+			}
+		}
+	}
+
+	.Ok(MockEtcdServer{
+		h2: h2Srv
+		state: st
+		certPem: certPem
+		port: port
+	})
+}
+
+def MockEtcdServer {
+	fun Endpoint(self) -> String {
+		if self.certPem.Len() > 0 { return "https://127.0.0.1:" + self.port.ToString() }
+		"http://127.0.0.1:" + self.port.ToString()
+	}
+
+	fun Close(var self) {
+		AcquireLock(self.state.mu)
+		self.state.stopped = true
+		ReleaseLock(self.state.mu)
+		self.h2.Close()
+	}
+}

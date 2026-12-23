@@ -1,0 +1,4 @@
+.lin/
+*.o
+*.out
+.DS_Store

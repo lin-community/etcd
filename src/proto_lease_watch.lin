@@ -1,0 +1,562 @@
+//! Sans-IO etcd v3 protobuf binary wire codec for Lease and Watch messages.
+
+import protobuf
+
+// ============================================================================
+// Lease Messages
+// ============================================================================
+
+/// Encodes an `etcdserverpb.LeaseGrantRequest`.
+pub fun EncodeLeaseGrantRequest(ttlSeconds: I64, leaseId: I64) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	if ttlSeconds != 0 {
+		w.WriteInt64Field(1 as I32, ttlSeconds)
+	}
+	if leaseId != 0 {
+		w.WriteInt64Field(2 as I32, leaseId)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.LeaseGrantRequest` into `(ttlSeconds, leaseId)`.
+pub fun DecodeLeaseGrantRequest(data: List[U8], limits: EtcdLimits) -> struct(I64, I64) ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseGrantRequest")
+	var r = protobuf.ProtoReader.New(data)
+	var ttl: I64 = 0
+	var id: I64 = 0
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				ttl = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				id = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(.(ttl, id))
+}
+
+/// Encodes an `etcdserverpb.LeaseGrantResponse`.
+pub fun EncodeLeaseGrantResponse(resp: LeaseGrantResponse) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	let hdr = EncodeResponseHeader(resp.header)
+	if hdr.Len() > 0 {
+		w.WriteMessageField(1 as I32, hdr)
+	}
+	if resp.id != 0 {
+		w.WriteInt64Field(2 as I32, resp.id)
+	}
+	if resp.ttl != 0 {
+		w.WriteInt64Field(3 as I32, resp.ttl)
+	}
+	if resp.error.Len() > 0 {
+		w.WriteStringField(4 as I32, resp.error)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.LeaseGrantResponse`.
+pub fun DecodeLeaseGrantResponse(data: List[U8], limits: EtcdLimits) -> LeaseGrantResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseGrantResponse")
+	var r = protobuf.ProtoReader.New(data)
+	var header = ResponseHeader.Empty()
+	var id: I64 = 0
+	var ttl: I64 = 0
+	var errStr = ""
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			2 => {
+				id = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				ttl = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				errStr = match r.ReadString() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(LeaseGrantResponse{
+		header: header
+		id: id
+		ttl: ttl
+		error: errStr
+	})
+}
+
+/// Encodes an `etcdserverpb.LeaseRevokeRequest` or `LeaseKeepAliveRequest` (both have `int64 ID = 1`).
+pub fun EncodeLeaseIdRequest(leaseId: I64) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	if leaseId != 0 {
+		w.WriteInt64Field(1 as I32, leaseId)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.LeaseRevokeRequest` or `LeaseKeepAliveRequest`.
+pub fun DecodeLeaseIdRequest(data: List[U8], limits: EtcdLimits) -> I64 ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseIdRequest")
+	var r = protobuf.ProtoReader.New(data)
+	var id: I64 = 0
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				id = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(id)
+}
+
+/// Encodes an `etcdserverpb.LeaseRevokeResponse`.
+pub fun EncodeLeaseRevokeResponse(resp: LeaseRevokeResponse) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	let hdr = EncodeResponseHeader(resp.header)
+	if hdr.Len() > 0 {
+		w.WriteMessageField(1 as I32, hdr)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.LeaseRevokeResponse`.
+pub fun DecodeLeaseRevokeResponse(data: List[U8], limits: EtcdLimits) -> LeaseRevokeResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseRevokeResponse")
+	var r = protobuf.ProtoReader.New(data)
+	var header = ResponseHeader.Empty()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(LeaseRevokeResponse{ header: header })
+}
+
+/// Encodes an `etcdserverpb.LeaseKeepAliveResponse`.
+pub fun EncodeLeaseKeepAliveResponse(resp: LeaseKeepAliveResponse) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	let hdr = EncodeResponseHeader(resp.header)
+	if hdr.Len() > 0 {
+		w.WriteMessageField(1 as I32, hdr)
+	}
+	if resp.id != 0 {
+		w.WriteInt64Field(2 as I32, resp.id)
+	}
+	if resp.ttl != 0 {
+		w.WriteInt64Field(3 as I32, resp.ttl)
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.LeaseKeepAliveResponse`.
+pub fun DecodeLeaseKeepAliveResponse(data: List[U8], limits: EtcdLimits) -> LeaseKeepAliveResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseKeepAliveResponse")
+	var r = protobuf.ProtoReader.New(data)
+	var header = ResponseHeader.Empty()
+	var id: I64 = 0
+	var ttl: I64 = 0
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			2 => {
+				id = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				ttl = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(LeaseKeepAliveResponse{ header: header; id: id; ttl: ttl })
+}
+
+// ============================================================================
+// Watch Messages
+// ============================================================================
+
+/// Wire-level decoded `WatchCreateRequest` fields.
+pub struct DecodedWatchCreate {
+	pub key: List[U8]
+	pub rangeEnd: List[U8]
+	pub startRevision: I64
+	pub prevKv: Bool
+	pub watchId: I64
+}
+
+/// Wire-level decoded `WatchResponse` frame.
+pub struct DecodedWatchResponse {
+	pub header: ResponseHeader
+	pub watchId: I64
+	pub created: Bool
+	pub canceled: Bool
+	pub compactRevision: I64
+	pub cancelReason: String
+	pub events: List[WatchEvent]
+}
+
+/// Encodes an `etcdserverpb.WatchRequest` containing a `WatchCreateRequest`.
+pub fun EncodeWatchCreateRequest(key: List[U8], opts: WatchOptions) -> List[U8] {
+	var createW = protobuf.ProtoWriter.New()
+	if key.Len() > 0 {
+		createW.WriteBytesField(1 as I32, key)
+	}
+	let rangeEnd = if opts.prefix { PrefixRangeEnd(key) } else { opts.rangeEnd }
+	if rangeEnd.Len() > 0 {
+		createW.WriteBytesField(2 as I32, rangeEnd)
+	}
+	if opts.startRevision != 0 {
+		createW.WriteInt64Field(3 as I32, opts.startRevision)
+	}
+	if opts.prevKv {
+		createW.WriteBoolField(6 as I32, true)
+	}
+	var outer = protobuf.ProtoWriter.New()
+	outer.WriteMessageField(1 as I32, createW.Bytes())
+	outer.Bytes()
+}
+
+/// Decodes an `etcdserverpb.WatchRequest` expecting a `create_request` (field 1).
+pub fun DecodeWatchCreateRequest(data: List[U8], limits: EtcdLimits) -> DecodedWatchCreate ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "WatchRequest")
+	var r = protobuf.ProtoReader.New(data)
+	var key: List[U8] = []
+	var rangeEnd: List[U8] = []
+	var startRevision: I64 = 0
+	var prevKv = false
+	var watchId: I64 = 0
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		if tag.fieldNumber == 1 as I32 {
+			var sub = match r.ReadSubReader() {
+				.Ok(sr) => sr
+				.Err(e) => return .Err(MapProtoErr(e))
+			}
+			for !sub.IsEof() {
+				let st = match sub.ReadTag() {
+					.Ok(t) => t
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				match st.fieldNumber as I64 {
+					1 => {
+						key = match sub.ReadBytes() {
+							.Ok(v) => v
+							.Err(e) => return .Err(MapProtoErr(e))
+						}
+					}
+					2 => {
+						rangeEnd = match sub.ReadBytes() {
+							.Ok(v) => v
+							.Err(e) => return .Err(MapProtoErr(e))
+						}
+					}
+					3 => {
+						startRevision = match sub.ReadInt64() {
+							.Ok(v) => v
+							.Err(e) => return .Err(MapProtoErr(e))
+						}
+					}
+					6 => {
+						prevKv = match sub.ReadBool() {
+							.Ok(v) => v
+							.Err(e) => return .Err(MapProtoErr(e))
+						}
+					}
+					7 => {
+						watchId = match sub.ReadInt64() {
+							.Ok(v) => v
+							.Err(e) => return .Err(MapProtoErr(e))
+						}
+					}
+					_ => {
+						if let .Err(e) = sub.SkipFieldTagged(st) {
+							return .Err(MapProtoErr(e))
+						}
+					}
+				}
+			}
+		} else {
+			if let .Err(e) = r.SkipFieldTagged(tag) {
+				return .Err(MapProtoErr(e))
+			}
+		}
+	}
+	.Ok(DecodedWatchCreate{
+		key: key
+		rangeEnd: rangeEnd
+		startRevision: startRevision
+		prevKv: prevKv
+		watchId: watchId
+	})
+}
+
+/// Encodes a `mvccpb.Event`.
+pub fun EncodeWatchEvent(ev: WatchEvent) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	let et = ev.eventType.ToI32()
+	if et != 0 as I32 {
+		w.WriteEnumField(1 as I32, et)
+	}
+	w.WriteMessageField(2 as I32, EncodeKeyValue(ev.kv))
+	if let .Some(prev) = ev.prevKv {
+		w.WriteMessageField(3 as I32, EncodeKeyValue(prev))
+	}
+	w.Bytes()
+}
+
+fun DecodeWatchEventReader(var r: protobuf.ProtoReader, watchId: I64, header: ResponseHeader) -> WatchEvent ! EtcdError {
+	var evType: WatchEventType = .Put
+	var kv = KvPair.Empty()
+	var prevKv: ?KvPair = .None
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				let v = match r.ReadInt32() {
+					.Ok(x) => x
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				evType = WatchEventType.FromI32(v)
+			}
+			2 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				kv = try DecodeKeyValueReader(var sub)
+			}
+			3 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				prevKv = .Some(try DecodeKeyValueReader(var sub))
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(WatchEvent{
+		eventType: evType
+		kv: kv
+		prevKv: prevKv
+		watchId: watchId
+		header: header
+	})
+}
+
+/// Encodes an `etcdserverpb.WatchResponse`.
+pub fun EncodeWatchResponse(resp: DecodedWatchResponse) -> List[U8] {
+	var w = protobuf.ProtoWriter.New()
+	let hdr = EncodeResponseHeader(resp.header)
+	if hdr.Len() > 0 {
+		w.WriteMessageField(1 as I32, hdr)
+	}
+	if resp.watchId != 0 {
+		w.WriteInt64Field(2 as I32, resp.watchId)
+	}
+	if resp.created {
+		w.WriteBoolField(3 as I32, true)
+	}
+	if resp.canceled {
+		w.WriteBoolField(4 as I32, true)
+	}
+	if resp.compactRevision != 0 {
+		w.WriteInt64Field(5 as I32, resp.compactRevision)
+	}
+	if resp.cancelReason.Len() > 0 {
+		w.WriteStringField(6 as I32, resp.cancelReason)
+	}
+	var i: I64 = 0
+	for i < resp.events.Len() {
+		w.WriteMessageField(11 as I32, EncodeWatchEvent(resp.events[i]))
+		i += 1
+	}
+	w.Bytes()
+}
+
+/// Decodes an `etcdserverpb.WatchResponse`, enforcing `maxMessageBytes` and `maxWatchEvents`.
+pub fun DecodeWatchResponse(data: List[U8], limits: EtcdLimits) -> DecodedWatchResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "WatchResponse")
+	var r = protobuf.ProtoReader.New(data)
+	var header = ResponseHeader.Empty()
+	var watchId: I64 = 0
+	var created = false
+	var canceled = false
+	var compactRevision: I64 = 0
+	var cancelReason = ""
+	let events: List[WatchEvent] = []
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			2 => {
+				watchId = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				created = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				canceled = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			5 => {
+				compactRevision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			6 => {
+				cancelReason = match r.ReadString() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			11 => {
+				if events.Len() >= limits.maxWatchEvents {
+					return .Err(EtcdError.LimitExceeded("WatchResponse events exceed maxWatchEvents " + limits.maxWatchEvents.ToString()))
+				}
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				events.Push(try DecodeWatchEventReader(var sub, watchId, header))
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	// Backfill watchId/header in case events arrived before fields 1 or 2 on the wire.
+	var i: I64 = 0
+	for i < events.Len() {
+		var ev = events[i]
+		ev.watchId = watchId
+		ev.header = header
+		events.Set(i, ev)
+		i += 1
+	}
+	.Ok(DecodedWatchResponse{
+		header: header
+		watchId: watchId
+		created: created
+		canceled: canceled
+		compactRevision: compactRevision
+		cancelReason: cancelReason
+		events: events
+	})
+}

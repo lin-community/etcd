@@ -1,0 +1,439 @@
+//! Core configuration, budget limits, and KV/Txn/Lease/Watch data models.
+
+/// Canonical etcd v3 gRPC service method paths.
+pub const METHOD_KV_RANGE: String = "/etcdserverpb.KV/Range"
+pub const METHOD_KV_PUT: String = "/etcdserverpb.KV/Put"
+pub const METHOD_KV_DELETE_RANGE: String = "/etcdserverpb.KV/DeleteRange"
+pub const METHOD_KV_TXN: String = "/etcdserverpb.KV/Txn"
+pub const METHOD_LEASE_GRANT: String = "/etcdserverpb.Lease/LeaseGrant"
+pub const METHOD_LEASE_REVOKE: String = "/etcdserverpb.Lease/LeaseRevoke"
+pub const METHOD_LEASE_KEEP_ALIVE: String = "/etcdserverpb.Lease/LeaseKeepAlive"
+pub const METHOD_WATCH_WATCH: String = "/etcdserverpb.Watch/Watch"
+
+/// Pre-allocation resource budgets enforced on all etcd wire messages and watch streams.
+pub struct EtcdLimits {
+	pub maxMessageBytes: I64 = 4194304
+	pub maxWatchEvents: I64 = 4096
+}
+
+def EtcdLimits {
+	/// Returns default resource budgets (`4 MiB` max message, `4096` max buffered watch events).
+	pub fun Default() -> EtcdLimits {
+		EtcdLimits{ maxMessageBytes: 4194304; maxWatchEvents: 4096 }
+	}
+
+	/// Validates that all budget limits are strictly positive.
+	pub fun Validate(self) -> Unit ! EtcdError {
+		if self.maxMessageBytes <= 0 {
+			return .Err(EtcdError.InvalidConfig("maxMessageBytes must be > 0"))
+		}
+		if self.maxWatchEvents <= 0 {
+			return .Err(EtcdError.InvalidConfig("maxWatchEvents must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Client connection, TLS, authentication, timeout, and resource limit configuration.
+pub struct EtcdConfig {
+	pub endpoint: String = "http://127.0.0.1:2379"
+	pub timeoutMs: I64 = 5000
+	pub connectTimeoutMs: I64 = 5000
+	pub tlsEnabled: Bool = false
+	pub rootCaPem: String = ""
+	pub serverName: String = ""
+	pub authToken: String = ""
+	pub limits: EtcdLimits = EtcdLimits{ maxMessageBytes: 4194304; maxWatchEvents: 4096 }
+}
+
+def EtcdConfig {
+	/// Returns conservative defaults pointing to `http://127.0.0.1:2379`.
+	pub fun Default() -> EtcdConfig {
+		EtcdConfig{
+			endpoint: "http://127.0.0.1:2379"
+			timeoutMs: 5000
+			connectTimeoutMs: 5000
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
+			authToken: ""
+			limits: EtcdLimits.Default()
+		}
+	}
+
+	/// Creates a default config targeting `endpoint` (e.g. `"http://127.0.0.1:2379"` or `"https://etcd.local:2379"`).
+	pub fun ForEndpoint(endpoint: String) -> EtcdConfig {
+		var cfg = EtcdConfig.Default()
+		cfg.endpoint = endpoint
+		cfg
+	}
+}
+
+// ============================================================================
+// etcd v3 Data Types
+// ============================================================================
+
+/// Common response header returned by all etcd v3 RPCs (`etcdserverpb.ResponseHeader`).
+pub struct ResponseHeader {
+	pub clusterId: U64 = 0u64
+	pub memberId: U64 = 0u64
+	pub revision: I64 = 0
+	pub raftTerm: U64 = 0u64
+}
+
+def ResponseHeader {
+	/// Returns a zero-initialized `ResponseHeader`.
+	pub fun Empty() -> ResponseHeader {
+		ResponseHeader{
+			clusterId: 0u64
+			memberId: 0u64
+			revision: 0
+			raftTerm: 0u64
+		}
+	}
+}
+
+/// A single versioned key-value entry (`mvccpb.KeyValue`).
+pub struct KvPair {
+	pub key: List[U8]
+	pub value: List[U8]
+	pub createRevision: I64 = 0
+	pub modRevision: I64 = 0
+	pub version: I64 = 0
+	pub lease: I64 = 0
+}
+
+def KvPair {
+	/// Returns an empty `KvPair`.
+	pub fun Empty() -> KvPair {
+		KvPair{
+			key: []
+			value: []
+			createRevision: 0
+			modRevision: 0
+			version: 0
+			lease: 0
+		}
+	}
+
+	/// Returns `key` decoded as a `String`.
+	pub fun KeyString(self) -> String {
+		BytesToStr(self.key)
+	}
+
+	/// Returns `value` decoded as a `String`.
+	pub fun ValueString(self) -> String {
+		BytesToStr(self.value)
+	}
+}
+
+/// Watch event mutation type (`mvccpb.Event.EventType`).
+pub enum WatchEventType {
+	Put
+	Delete
+}
+
+def WatchEventType {
+	/// Converts wire enum integer (`0` = PUT, `1` = DELETE) into `WatchEventType`.
+	pub fun FromI32(raw: I32) -> WatchEventType {
+		if raw == 1 as I32 {
+			.Delete
+		} else {
+			.Put
+		}
+	}
+
+	/// Converts `WatchEventType` to its protobuf wire enum value.
+	pub fun ToI32(self) -> I32 {
+		match self {
+			.Put => 0 as I32
+			.Delete => 1 as I32
+		}
+	}
+}
+
+def WatchEventType: Eq {
+	pub fun Eq(self, other: WatchEventType) -> Bool {
+		self.ToI32() == other.ToI32()
+	}
+}
+
+/// A single incremental change delivered by `WatchStream.NextEvent`.
+pub struct WatchEvent {
+	pub eventType: WatchEventType
+	pub kv: KvPair
+	pub prevKv: ?KvPair
+	pub watchId: I64 = 0
+	pub header: ResponseHeader = ResponseHeader{
+		clusterId: 0u64
+		memberId: 0u64
+		revision: 0
+		raftTerm: 0u64
+	}
+}
+
+/// Options for `Put` operations.
+pub struct PutOptions {
+	pub lease: I64 = 0
+	pub prevKv: Bool = false
+	pub ignoreValue: Bool = false
+	pub ignoreLease: Bool = false
+}
+
+def PutOptions {
+	/// Returns default `PutOptions` (no lease, no prevKv).
+	pub fun Default() -> PutOptions {
+		PutOptions{
+			lease: 0
+			prevKv: false
+			ignoreValue: false
+			ignoreLease: false
+		}
+	}
+}
+
+/// Response from `KV.Put`.
+pub struct PutResponse {
+	pub header: ResponseHeader
+	pub prevKv: ?KvPair
+}
+
+/// Options for `KV.Range` queries.
+pub struct RangeOptions {
+	pub rangeEnd: List[U8] = []
+	pub limit: I64 = 0
+	pub revision: I64 = 0
+	pub keysOnly: Bool = false
+	pub countOnly: Bool = false
+}
+
+def RangeOptions {
+	/// Returns default `RangeOptions` (single-key query, no limit).
+	pub fun Default() -> RangeOptions {
+		RangeOptions{
+			rangeEnd: []
+			limit: 0
+			revision: 0
+			keysOnly: false
+			countOnly: false
+		}
+	}
+}
+
+/// Response from `KV.Range`.
+pub struct RangeResponse {
+	pub header: ResponseHeader
+	pub kvs: List[KvPair]
+	pub more: Bool
+	pub count: I64
+}
+
+/// Response from `KV.DeleteRange`.
+pub struct DeleteResponse {
+	pub header: ResponseHeader
+	pub deleted: I64
+	pub prevKvs: List[KvPair]
+}
+
+/// Response from `Lease.LeaseGrant`.
+pub struct LeaseGrantResponse {
+	pub header: ResponseHeader
+	pub id: I64
+	pub ttl: I64
+	pub error: String
+}
+
+/// Response from `Lease.LeaseKeepAlive`.
+pub struct LeaseKeepAliveResponse {
+	pub header: ResponseHeader
+	pub id: I64
+	pub ttl: I64
+}
+
+/// Response from `Lease.LeaseRevoke`.
+pub struct LeaseRevokeResponse {
+	pub header: ResponseHeader
+}
+
+/// Options for opening a `WatchStream`.
+pub struct WatchOptions {
+	pub rangeEnd: List[U8] = []
+	pub startRevision: I64 = 0
+	pub prevKv: Bool = false
+	pub prefix: Bool = false
+}
+
+def WatchOptions {
+	/// Returns default `WatchOptions` (single key, latest revision).
+	pub fun Default() -> WatchOptions {
+		WatchOptions{
+			rangeEnd: []
+			startRevision: 0
+			prevKv: false
+			prefix: false
+		}
+	}
+}
+
+/// Comparison operator for `TxnCompare` (`etcdserverpb.Compare.CompareResult`).
+pub enum CompareResult {
+	Equal
+	Greater
+	Less
+	NotEqual
+}
+
+def CompareResult {
+	/// Converts wire enum integer into `CompareResult`.
+	pub fun FromI32(raw: I32) -> CompareResult {
+		match raw as I64 {
+			1 => .Greater
+			2 => .Less
+			3 => .NotEqual
+			_ => .Equal
+		}
+	}
+
+	/// Converts `CompareResult` into wire enum integer.
+	pub fun ToI32(self) -> I32 {
+		match self {
+			.Equal => 0 as I32
+			.Greater => 1 as I32
+			.Less => 2 as I32
+			.NotEqual => 3 as I32
+		}
+	}
+}
+
+/// Comparison target field for `TxnCompare` (`etcdserverpb.Compare.CompareTarget`).
+pub enum CompareTarget {
+	Version
+	CreateRevision
+	ModRevision
+	Value
+	Lease
+}
+
+def CompareTarget {
+	/// Converts wire enum integer into `CompareTarget`.
+	pub fun FromI32(raw: I32) -> CompareTarget {
+		match raw as I64 {
+			1 => .CreateRevision
+			2 => .ModRevision
+			3 => .Value
+			4 => .Lease
+			_ => .Version
+		}
+	}
+
+	/// Converts `CompareTarget` into wire enum integer.
+	pub fun ToI32(self) -> I32 {
+		match self {
+			.Version => 0 as I32
+			.CreateRevision => 1 as I32
+			.ModRevision => 2 as I32
+			.Value => 3 as I32
+			.Lease => 4 as I32
+		}
+	}
+}
+
+/// A single transaction compare predicate (`etcdserverpb.Compare`).
+pub struct TxnCompare {
+	pub result: CompareResult
+	pub target: CompareTarget
+	pub key: List[U8]
+	pub rangeEnd: List[U8] = []
+	pub intTarget: I64 = 0
+	pub valueTarget: List[U8] = []
+}
+
+def TxnCompare {
+	/// Compares a key's `create_revision` against `rev` (e.g. `Equal, 0` checks key absence).
+	pub fun CreateRevision(key: List[U8], op: CompareResult, rev: I64) -> TxnCompare {
+		TxnCompare{
+			result: op
+			target: .CreateRevision
+			key: key
+			rangeEnd: []
+			intTarget: rev
+			valueTarget: []
+		}
+	}
+
+	/// Compares a key's `mod_revision` against `rev`.
+	pub fun ModRevision(key: List[U8], op: CompareResult, rev: I64) -> TxnCompare {
+		TxnCompare{
+			result: op
+			target: .ModRevision
+			key: key
+			rangeEnd: []
+			intTarget: rev
+			valueTarget: []
+		}
+	}
+
+	/// Compares a key's `version` against `ver`.
+	pub fun Version(key: List[U8], op: CompareResult, ver: I64) -> TxnCompare {
+		TxnCompare{
+			result: op
+			target: .Version
+			key: key
+			rangeEnd: []
+			intTarget: ver
+			valueTarget: []
+		}
+	}
+
+	/// Compares a key's raw `value` bytes against `val`.
+	pub fun Value(key: List[U8], op: CompareResult, val: List[U8]) -> TxnCompare {
+		TxnCompare{
+			result: op
+			target: .Value
+			key: key
+			rangeEnd: []
+			intTarget: 0
+			valueTarget: val
+		}
+	}
+
+	/// Compares a key's attached `lease` ID against `leaseId`.
+	pub fun Lease(key: List[U8], op: CompareResult, leaseId: I64) -> TxnCompare {
+		TxnCompare{
+			result: op
+			target: .Lease
+			key: key
+			rangeEnd: []
+			intTarget: leaseId
+			valueTarget: []
+		}
+	}
+}
+
+/// A single non-recursive operation inside a `TxnRequest` (`etcdserverpb.RequestOp`).
+pub enum TxnOp {
+	Range(List[U8], RangeOptions)
+	Put(List[U8], List[U8], PutOptions)
+	Delete(List[U8], List[U8], Bool)
+}
+
+/// Atomic compare-and-swap transaction (`etcdserverpb.TxnRequest`).
+pub struct TxnRequest {
+	pub compare: List[TxnCompare]
+	pub success: List[TxnOp]
+	pub failure: List[TxnOp]
+}
+
+/// A single operation response inside a `TxnResponse` (`etcdserverpb.ResponseOp`).
+pub enum TxnOpResponse {
+	Range(RangeResponse)
+	Put(PutResponse)
+	Delete(DeleteResponse)
+}
+
+/// Result of an atomic `KV.Txn` call (`etcdserverpb.TxnResponse`).
+pub struct TxnResponse {
+	pub header: ResponseHeader
+	pub succeeded: Bool
+	pub responses: List[TxnOpResponse]
+}
