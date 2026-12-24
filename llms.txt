@@ -1,0 +1,170 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Pure-Lin etcd v3 client (`EtcdClient`) over HTTP/2 + gRPC (`h2c` and verified TLS 1.3).
+- `pub struct EtcdClient { /* private fields */ }` — Thread-safe pure-Lin etcd v3 client supporting KV, Txn, Lease, and incremental Watch streams.
+- `pub fun EtcdClient.Connect(cfg: EtcdConfig) -> Result[EtcdClient,EtcdError]` — Validates `cfg` and connects to the configured etcd v3 endpoint over h2c or verified TLS 1.3.
+- `pub fun EtcdClient.IsClosed(self) -> Bool` — Returns `true` if `Close()` has been called on this client.
+- `pub fun EtcdClient.Put(self, key: String, value: String) -> Result[PutResponse,EtcdError]` — Puts a UTF-8 `key` and `value` into etcd.
+- `pub fun EtcdClient.PutWithLease(self, key: String, value: String, leaseId: I64) -> Result[PutResponse,EtcdError]` — Puts a UTF-8 `key` and `value` attached to `leaseId`.
+- `pub fun EtcdClient.PutBytes(self, key: List[U8], value: List[U8], opts: PutOptions) -> Result[PutResponse,EtcdError]` — Puts raw byte `key` and `value` with full `PutOptions`.
+- `pub fun EtcdClient.Get(self, key: String) -> Result[Option[KvPair],EtcdError]` — Fetches a single UTF-8 key, returning `.Some(kv)` if present or `.None` if absent.
+- `pub fun EtcdClient.Range(self, key: List[U8], opts: RangeOptions) -> Result[RangeResponse,EtcdError]` — Executes a raw `KV.Range` query with full `RangeOptions`.
+- `pub fun EtcdClient.PrefixRange(self, prefix: String) -> Result[List[KvPair],EtcdError]` — Lists all key-value pairs sharing the UTF-8 `prefix` using `PrefixRangeEnd`.
+- `pub fun EtcdClient.PrefixRangeBytes(self, prefix: List[U8], limit: I64) -> Result[RangeResponse,EtcdError]` — Lists key-value pairs sharing raw byte `prefix` with optional `limit` (`0` = unlimited).
+- `pub fun EtcdClient.Delete(self, key: String) -> Result[DeleteResponse,EtcdError]` — Deletes a single UTF-8 key.
+- `pub fun EtcdClient.DeleteBytes(self, key: List[U8], rangeEnd: List[U8], prevKv: Bool) -> Result[DeleteResponse,EtcdError]` — Deletes a key or key range `[key, rangeEnd)` with optional `prevKv` capture.
+- `pub fun EtcdClient.Txn(self, req: TxnRequest) -> Result[TxnResponse,EtcdError]` — Executes an atomic Compare-And-Swap transaction (`KV.Txn`).
+- `pub fun EtcdClient.GrantLease(self, ttlSeconds: I64) -> Result[LeaseGrantResponse,EtcdError]` — Grants a new lease with the requested `ttlSeconds` (`> 0`).
+- `pub fun EtcdClient.KeepAliveOnce(self, leaseId: I64) -> Result[LeaseKeepAliveResponse,EtcdError]` — Refreshes `leaseId` once via `GrpcClient.ClientStream` (`/etcdserverpb.Lease/LeaseKeepAlive`).
+- `pub fun EtcdClient.RevokeLease(self, leaseId: I64) -> Result[LeaseRevokeResponse,EtcdError]` — Revokes `leaseId`, immediately expiring it and deleting all attached keys.
+- `pub fun EtcdClient.Watch(self, key: String, opts: WatchOptions) -> Result[WatchStream,EtcdError]` — Opens a long-lived incremental `WatchStream` for UTF-8 `key` (or prefix when `opts.prefix = true`).
+- `pub fun EtcdClient.WatchBytes(self, key: List[U8], opts: WatchOptions) -> Result[WatchStream,EtcdError]` — Opens a long-lived incremental `WatchStream` for raw byte `key`.
+- `pub fun EtcdClient.WatchPrefix(self, prefix: String) -> Result[WatchStream,EtcdError]` — Convenience helper opening a prefix `WatchStream` on `prefix`.
+- `pub fun EtcdClient.Close(self)` — Gracefully closes the underlying gRPC/HTTP/2 connection (idempotent).
+- `pub struct ParsedEndpoint { pub host: String pub port: I64 pub tlsEnabled: Bool }` — Validated host, port, and TLS flag extracted from `EtcdConfig.endpoint`.
+- `pub fun ParseEndpoint(endpoint: String, tlsOverride: Bool) -> Result[ParsedEndpoint,EtcdError]` — Validates and parses an etcd endpoint string (`http://host:port`, `https://host:port`, `host:port`, or `[::1]:port`).
+- `pub fun ValidateConfig(cfg: EtcdConfig) -> Result[ParsedEndpoint,EtcdError]` — Validates all fields of `EtcdConfig` and returns the parsed endpoint.
+- `pub fun StrToBytes(s: String) -> List[U8]` — Converts a `String` into an owned `List[U8]` copy of its UTF-8 bytes.
+- `pub fun BytesToStr(bs: List[U8]) -> String` — Converts a `List[U8]` into a `String` (zero-copy slice conversion).
+- `pub enum EtcdErrorKind { InvalidConfig RpcError NotFound LockHeld LeaseExpired LimitExceeded Timeout Network Tls }` — Categorized error kinds returned by `etcd` operations.
+- `pub fun EtcdErrorKind.Name(self) -> String` — Returns a stable uppercase name for this error kind.
+- `pub fun EtcdErrorKind.Code(self) -> I64` — Returns an integer discriminant for equality checks.
+- `pub fun EtcdErrorKind.Eq(self, other: EtcdErrorKind) -> Bool`
+- `pub fun EtcdErrorKind.ToString(self) -> String`
+- `pub struct EtcdError { pub kind: EtcdErrorKind pub message: String pub grpcStatus: I64 }` — Structured error returned by all `etcd` APIs.
+- `pub fun EtcdError.New(kind: EtcdErrorKind, message: String) -> EtcdError` — Creates an `EtcdError` with the given kind and message.
+- `pub fun EtcdError.WithGrpcStatus(kind: EtcdErrorKind, message: String, grpcStatus: I64) -> EtcdError` — Creates an `EtcdError` carrying an underlying gRPC status code.
+- `pub fun EtcdError.InvalidConfig(msg: String) -> EtcdError` — Creates an `InvalidConfig` error.
+- `pub fun EtcdError.RpcError(msg: String, statusCode: I64) -> EtcdError` — Creates an `RpcError` error with an optional gRPC status code.
+- `pub fun EtcdError.NotFound(msg: String) -> EtcdError` — Creates a `NotFound` error.
+- `pub fun EtcdError.LockHeld(msg: String) -> EtcdError` — Creates a `LockHeld` error.
+- `pub fun EtcdError.LeaseExpired(msg: String) -> EtcdError` — Creates a `LeaseExpired` error.
+- `pub fun EtcdError.LimitExceeded(msg: String) -> EtcdError` — Creates a `LimitExceeded` error.
+- `pub fun EtcdError.Timeout(msg: String) -> EtcdError` — Creates a `Timeout` error.
+- `pub fun EtcdError.Network(msg: String) -> EtcdError` — Creates a `Network` error.
+- `pub fun EtcdError.Tls(msg: String) -> EtcdError` — Creates a `Tls` error.
+- `pub fun EtcdError.Format(self) -> String` — Formats this error as `"etcd(<KIND>): <message>"`.
+- `pub fun EtcdError.ToString(self) -> String`
+- `pub struct EtcdMutex { /* private fields */ }` — Distributed mutual exclusion lock backed by an etcd v3 Lease and atomic `Txn` CAS.
+- `pub fun EtcdMutex.New(client: EtcdClient, key: String, ttlSeconds: I64) -> Result[EtcdMutex,EtcdError]` — Creates an `EtcdMutex` guarding `key` with lease TTL `ttlSeconds` (`> 0`).
+- `pub fun EtcdMutex.NewWithOwner(client: EtcdClient, key: String, ownerValue: String, ttlSeconds: I64) -> Result[EtcdMutex,EtcdError]` — Creates an `EtcdMutex` guarding `key` with a custom `ownerValue` payload and `ttlSeconds` (`> 0`).
+- `pub fun EtcdMutex.Key(self) -> String` — Returns the etcd key guarded by this mutex.
+- `pub fun EtcdMutex.LeaseId(self) -> I64` — Returns the currently active lease ID (`0` when unlocked).
+- `pub fun EtcdMutex.IsHeld(self) -> Bool` — Returns `true` if this handle currently holds the lock.
+- `pub fun EtcdMutex.TryLock(self) -> Result[Unit,EtcdError]` — Attempts a single non-blocking atomic Lease + `Txn` CAS lock acquisition.
+- `pub fun EtcdMutex.Lock(self, timeoutMs: I64) -> Result[Unit,EtcdError]` — Acquires the lock, waiting up to `timeoutMs` milliseconds (`0` = wait indefinitely) via incremental Watch.
+- `pub fun EtcdMutex.Unlock(self) -> Result[Unit,EtcdError]` — Releases the lock by deleting the lock key and revoking the attached lease (idempotent when unlocked).
+- `pub fun PrefixRangeEnd(prefix: List[U8]) -> List[U8]` — Computes the exclusive upper bound `range_end` for an etcd v3 prefix query.
+- `pub fun PrefixRangeEndStr(prefix: String) -> List[U8]` — Convenience helper computing `PrefixRangeEnd` directly from a UTF-8 `String` prefix.
+- `pub fun EncodeResponseHeader(h: ResponseHeader) -> List[U8]` — Encodes an `etcdserverpb.ResponseHeader`.
+- `pub fun DecodeResponseHeaderReader(var r: protobuf.ProtoReader) -> Result[ResponseHeader,EtcdError]` — Decodes an `etcdserverpb.ResponseHeader` from a bounded `ProtoReader`.
+- `pub fun EncodeKeyValue(kv: KvPair) -> List[U8]` — Encodes a `mvccpb.KeyValue`.
+- `pub fun DecodeKeyValueReader(var r: protobuf.ProtoReader) -> Result[KvPair,EtcdError]` — Decodes a `mvccpb.KeyValue` from a bounded `ProtoReader`.
+- `pub fun EncodeRangeRequest(key: List[U8], opts: RangeOptions) -> List[U8]` — Encodes an `etcdserverpb.RangeRequest`.
+- `pub fun DecodeRangeRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],RangeOptions),EtcdError]` — Decodes an `etcdserverpb.RangeRequest` into `(key, RangeOptions)`.
+- `pub fun EncodeRangeResponse(resp: RangeResponse) -> List[U8]` — Encodes an `etcdserverpb.RangeResponse`.
+- `pub fun DecodeRangeResponse(data: List[U8], limits: EtcdLimits) -> Result[RangeResponse,EtcdError]` — Decodes an `etcdserverpb.RangeResponse`, enforcing `limits.maxMessageBytes`.
+- `pub fun EncodePutRequest(key: List[U8], value: List[U8], opts: PutOptions) -> List[U8]` — Encodes an `etcdserverpb.PutRequest`.
+- `pub fun DecodePutRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],List[U8],PutOptions),EtcdError]` — Decodes an `etcdserverpb.PutRequest` into `(key, value, PutOptions)`.
+- `pub fun EncodePutResponse(resp: PutResponse) -> List[U8]` — Encodes an `etcdserverpb.PutResponse`.
+- `pub fun DecodePutResponse(data: List[U8], limits: EtcdLimits) -> Result[PutResponse,EtcdError]` — Decodes an `etcdserverpb.PutResponse`, enforcing `limits.maxMessageBytes`.
+- `pub fun EncodeLeaseGrantRequest(ttlSeconds: I64, leaseId: I64) -> List[U8]` — Encodes an `etcdserverpb.LeaseGrantRequest`.
+- `pub fun DecodeLeaseGrantRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(I64,I64),EtcdError]` — Decodes an `etcdserverpb.LeaseGrantRequest` into `(ttlSeconds, leaseId)`.
+- `pub fun EncodeLeaseGrantResponse(resp: LeaseGrantResponse) -> List[U8]` — Encodes an `etcdserverpb.LeaseGrantResponse`.
+- `pub fun DecodeLeaseGrantResponse(data: List[U8], limits: EtcdLimits) -> Result[LeaseGrantResponse,EtcdError]` — Decodes an `etcdserverpb.LeaseGrantResponse`.
+- `pub fun EncodeLeaseIdRequest(leaseId: I64) -> List[U8]` — Encodes an `etcdserverpb.LeaseRevokeRequest` or `LeaseKeepAliveRequest` (both have `int64 ID = 1`).
+- `pub fun DecodeLeaseIdRequest(data: List[U8], limits: EtcdLimits) -> Result[I64,EtcdError]` — Decodes an `etcdserverpb.LeaseRevokeRequest` or `LeaseKeepAliveRequest`.
+- `pub fun EncodeLeaseRevokeResponse(resp: LeaseRevokeResponse) -> List[U8]` — Encodes an `etcdserverpb.LeaseRevokeResponse`.
+- `pub fun DecodeLeaseRevokeResponse(data: List[U8], limits: EtcdLimits) -> Result[LeaseRevokeResponse,EtcdError]` — Decodes an `etcdserverpb.LeaseRevokeResponse`.
+- `pub fun EncodeLeaseKeepAliveResponse(resp: LeaseKeepAliveResponse) -> List[U8]` — Encodes an `etcdserverpb.LeaseKeepAliveResponse`.
+- `pub fun DecodeLeaseKeepAliveResponse(data: List[U8], limits: EtcdLimits) -> Result[LeaseKeepAliveResponse,EtcdError]` — Decodes an `etcdserverpb.LeaseKeepAliveResponse`.
+- `pub struct DecodedWatchCreate { pub key: List[U8] pub rangeEnd: List[U8] pub startRevision: I64 pub prevKv: Bool pub watchId: I64 }` — Wire-level decoded `WatchCreateRequest` fields.
+- `pub struct DecodedWatchResponse { pub header: ResponseHeader pub watchId: I64 pub created: Bool pub canceled: Bool pub compactRevision: I64 pub cancelReason: String pub events: List[WatchEvent] }` — Wire-level decoded `WatchResponse` frame.
+- `pub fun EncodeWatchCreateRequest(key: List[U8], opts: WatchOptions) -> List[U8]` — Encodes an `etcdserverpb.WatchRequest` containing a `WatchCreateRequest`.
+- `pub fun DecodeWatchCreateRequest(data: List[U8], limits: EtcdLimits) -> Result[DecodedWatchCreate,EtcdError]` — Decodes an `etcdserverpb.WatchRequest` expecting a `create_request` (field 1).
+- `pub fun EncodeWatchEvent(ev: WatchEvent) -> List[U8]` — Encodes a `mvccpb.Event`.
+- `pub fun EncodeWatchResponse(resp: DecodedWatchResponse) -> List[U8]` — Encodes an `etcdserverpb.WatchResponse`.
+- `pub fun DecodeWatchResponse(data: List[U8], limits: EtcdLimits) -> Result[DecodedWatchResponse,EtcdError]` — Decodes an `etcdserverpb.WatchResponse`, enforcing `maxMessageBytes` and `maxWatchEvents`.
+- `pub fun EncodeDeleteRangeRequest(key: List[U8], rangeEnd: List[U8], prevKv: Bool) -> List[U8]` — Encodes an `etcdserverpb.DeleteRangeRequest`.
+- `pub fun DecodeDeleteRangeRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],List[U8],Bool),EtcdError]` — Decodes an `etcdserverpb.DeleteRangeRequest` into `(key, rangeEnd, prevKv)`.
+- `pub fun EncodeDeleteRangeResponse(resp: DeleteResponse) -> List[U8]` — Encodes an `etcdserverpb.DeleteRangeResponse`.
+- `pub fun DecodeDeleteRangeResponse(data: List[U8], limits: EtcdLimits) -> Result[DeleteResponse,EtcdError]` — Decodes an `etcdserverpb.DeleteRangeResponse`, enforcing `limits.maxMessageBytes`.
+- `pub fun EncodeTxnRequest(req: TxnRequest) -> List[U8]` — Encodes an `etcdserverpb.TxnRequest`.
+- `pub fun DecodeTxnRequest(data: List[U8], limits: EtcdLimits) -> Result[TxnRequest,EtcdError]` — Decodes an `etcdserverpb.TxnRequest`, enforcing `limits.maxMessageBytes`.
+- `pub fun EncodeTxnResponse(resp: TxnResponse) -> List[U8]` — Encodes an `etcdserverpb.TxnResponse`.
+- `pub fun DecodeTxnResponse(data: List[U8], limits: EtcdLimits) -> Result[TxnResponse,EtcdError]` — Decodes an `etcdserverpb.TxnResponse`, enforcing `limits.maxMessageBytes`.
+- `pub const METHOD_KV_RANGE: String` — Canonical etcd v3 gRPC service method paths.
+- `pub const METHOD_KV_PUT: String` — Canonical etcd v3 gRPC service method paths.
+- `pub const METHOD_KV_DELETE_RANGE: String` — Canonical etcd v3 gRPC service method paths.
+- `pub const METHOD_KV_TXN: String` — Canonical etcd v3 gRPC service method paths.
+- `pub const METHOD_LEASE_GRANT: String`
+- `pub const METHOD_LEASE_REVOKE: String`
+- `pub const METHOD_LEASE_KEEP_ALIVE: String`
+- `pub const METHOD_WATCH_WATCH: String`
+- `pub struct EtcdLimits { pub maxMessageBytes: I64 pub maxWatchEvents: I64 }` — Pre-allocation resource budgets enforced on all etcd wire messages and watch streams.
+- `pub fun EtcdLimits.Default() -> EtcdLimits` — Returns default resource budgets (`4 MiB` max message, `4096` max buffered watch events).
+- `pub fun EtcdLimits.Validate(self) -> Result[Unit,EtcdError]` — Validates that all budget limits are strictly positive.
+- `pub struct EtcdConfig { pub endpoint: String pub timeoutMs: I64 pub connectTimeoutMs: I64 pub tlsEnabled: Bool pub rootCaPem: String pub serverName: String pub authToken: String pub limits: EtcdLimits }` — Client connection, TLS, authentication, timeout, and resource limit configuration.
+- `pub fun EtcdConfig.Default() -> EtcdConfig` — Returns conservative defaults pointing to `http://127.0.0.1:2379`.
+- `pub fun EtcdConfig.ForEndpoint(endpoint: String) -> EtcdConfig` — Creates a default config targeting `endpoint` (e.g. `"http://127.0.0.1:2379"` or `"https://etcd.local:2379"`).
+- `pub struct ResponseHeader { pub clusterId: U64 pub memberId: U64 pub revision: I64 pub raftTerm: U64 }` — Common response header returned by all etcd v3 RPCs (`etcdserverpb.ResponseHeader`).
+- `pub fun ResponseHeader.Empty() -> ResponseHeader` — Returns a zero-initialized `ResponseHeader`.
+- `pub struct KvPair { pub key: List[U8] pub value: List[U8] pub createRevision: I64 pub modRevision: I64 pub version: I64 pub lease: I64 }` — A single versioned key-value entry (`mvccpb.KeyValue`).
+- `pub fun KvPair.Empty() -> KvPair` — Returns an empty `KvPair`.
+- `pub fun KvPair.KeyString(self) -> String` — Returns `key` decoded as a `String`.
+- `pub fun KvPair.ValueString(self) -> String` — Returns `value` decoded as a `String`.
+- `pub enum WatchEventType { Put Delete }` — Watch event mutation type (`mvccpb.Event.EventType`).
+- `pub fun WatchEventType.FromI32(raw: I32) -> WatchEventType` — Converts wire enum integer (`0` = PUT, `1` = DELETE) into `WatchEventType`.
+- `pub fun WatchEventType.ToI32(self) -> I32` — Converts `WatchEventType` to its protobuf wire enum value.
+- `pub fun WatchEventType.Eq(self, other: WatchEventType) -> Bool`
+- `pub struct WatchEvent { pub eventType: WatchEventType pub kv: KvPair pub prevKv: Option[KvPair] pub watchId: I64 pub header: ResponseHeader }` — A single incremental change delivered by `WatchStream.NextEvent`.
+- `pub struct PutOptions { pub lease: I64 pub prevKv: Bool pub ignoreValue: Bool pub ignoreLease: Bool }` — Options for `Put` operations.
+- `pub fun PutOptions.Default() -> PutOptions` — Returns default `PutOptions` (no lease, no prevKv).
+- `pub struct PutResponse { pub header: ResponseHeader pub prevKv: Option[KvPair] }` — Response from `KV.Put`.
+- `pub struct RangeOptions { pub rangeEnd: List[U8] pub limit: I64 pub revision: I64 pub keysOnly: Bool pub countOnly: Bool }` — Options for `KV.Range` queries.
+- `pub fun RangeOptions.Default() -> RangeOptions` — Returns default `RangeOptions` (single-key query, no limit).
+- `pub struct RangeResponse { pub header: ResponseHeader pub kvs: List[KvPair] pub more: Bool pub count: I64 }` — Response from `KV.Range`.
+- `pub struct DeleteResponse { pub header: ResponseHeader pub deleted: I64 pub prevKvs: List[KvPair] }` — Response from `KV.DeleteRange`.
+- `pub struct LeaseGrantResponse { pub header: ResponseHeader pub id: I64 pub ttl: I64 pub error: String }` — Response from `Lease.LeaseGrant`.
+- `pub struct LeaseKeepAliveResponse { pub header: ResponseHeader pub id: I64 pub ttl: I64 }` — Response from `Lease.LeaseKeepAlive`.
+- `pub struct LeaseRevokeResponse { pub header: ResponseHeader }` — Response from `Lease.LeaseRevoke`.
+- `pub struct WatchOptions { pub rangeEnd: List[U8] pub startRevision: I64 pub prevKv: Bool pub prefix: Bool }` — Options for opening a `WatchStream`.
+- `pub fun WatchOptions.Default() -> WatchOptions` — Returns default `WatchOptions` (single key, latest revision).
+- `pub enum CompareResult { Equal Greater Less NotEqual }` — Comparison operator for `TxnCompare` (`etcdserverpb.Compare.CompareResult`).
+- `pub fun CompareResult.FromI32(raw: I32) -> CompareResult` — Converts wire enum integer into `CompareResult`.
+- `pub fun CompareResult.ToI32(self) -> I32` — Converts `CompareResult` into wire enum integer.
+- `pub enum CompareTarget { Version CreateRevision ModRevision Value Lease }` — Comparison target field for `TxnCompare` (`etcdserverpb.Compare.CompareTarget`).
+- `pub fun CompareTarget.FromI32(raw: I32) -> CompareTarget` — Converts wire enum integer into `CompareTarget`.
+- `pub fun CompareTarget.ToI32(self) -> I32` — Converts `CompareTarget` into wire enum integer.
+- `pub struct TxnCompare { pub result: CompareResult pub target: CompareTarget pub key: List[U8] pub rangeEnd: List[U8] pub intTarget: I64 pub valueTarget: List[U8] }` — A single transaction compare predicate (`etcdserverpb.Compare`).
+- `pub fun TxnCompare.CreateRevision(key: List[U8], op: CompareResult, rev: I64) -> TxnCompare` — Compares a key's `create_revision` against `rev` (e.g. `Equal, 0` checks key absence).
+- `pub fun TxnCompare.ModRevision(key: List[U8], op: CompareResult, rev: I64) -> TxnCompare` — Compares a key's `mod_revision` against `rev`.
+- `pub fun TxnCompare.Version(key: List[U8], op: CompareResult, ver: I64) -> TxnCompare` — Compares a key's `version` against `ver`.
+- `pub fun TxnCompare.Value(key: List[U8], op: CompareResult, val: List[U8]) -> TxnCompare` — Compares a key's raw `value` bytes against `val`.
+- `pub fun TxnCompare.Lease(key: List[U8], op: CompareResult, leaseId: I64) -> TxnCompare` — Compares a key's attached `lease` ID against `leaseId`.
+- `pub enum TxnOp { Range(List[U8], RangeOptions) Put(List[U8], List[U8], PutOptions) Delete(List[U8], List[U8], Bool) }` — A single non-recursive operation inside a `TxnRequest` (`etcdserverpb.RequestOp`).
+- `pub struct TxnRequest { pub compare: List[TxnCompare] pub success: List[TxnOp] pub failure: List[TxnOp] }` — Atomic compare-and-swap transaction (`etcdserverpb.TxnRequest`).
+- `pub enum TxnOpResponse { Range(RangeResponse) Put(PutResponse) Delete(DeleteResponse) }` — A single operation response inside a `TxnResponse` (`etcdserverpb.ResponseOp`).
+- `pub struct TxnResponse { pub header: ResponseHeader pub succeeded: Bool pub responses: List[TxnOpResponse] }` — Result of an atomic `KV.Txn` call (`etcdserverpb.TxnResponse`).
+- `pub struct WatchStream { /* private fields */ }` — Persistent incremental etcd v3 Watch stream operating directly on an HTTP/2 connection.
+- `pub fun OpenWatchStream(cfg: EtcdConfig, parsed: ParsedEndpoint, key: List[U8], opts: WatchOptions) -> Result[WatchStream,EtcdError]` — Opens a dedicated HTTP/2 connection and creates an etcd v3 Watch stream without holding any `EtcdClient` lock.
+- `pub fun WatchStream.WatchId(self) -> I64` — Returns the server-assigned watch ID once a WatchResponse frame has been received (`0` before).
+- `pub fun WatchStream.IsClosed(self) -> Bool` — Returns `true` if `Cancel()` or `Close()` has been called.
+- `pub fun WatchStream.NextEvent(self, timeoutMs: I64) -> Result[Option[WatchEvent],EtcdError]` — Reads the next incremental `WatchEvent`, waiting up to `timeoutMs` milliseconds (`0` = no timeout).
+- `pub fun WatchStream.Cancel(self)` — Cancels the Watch stream by sending HTTP/2 `RST_STREAM(CANCEL)` and closing its `H2Conn` (idempotent).
+- `pub fun WatchStream.Close(self)` — Closes the Watch stream (alias for `Cancel()`, idempotent).
+
