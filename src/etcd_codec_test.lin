@@ -41,7 +41,10 @@ fun TestProtobufGoldenVectors(t: ^testing.Test) {
 	putOpts.lease = 42
 	putOpts.prevKv = true
 	let putWire = EncodePutRequest(StrToBytes("foo"), StrToBytes("bar"), putOpts)
-	let putGolden: List[U8] = [0x0Au8, 0x03u8, 0x66u8, 0x6Fu8, 0x6Fu8, 0x12u8, 0x03u8, 0x62u8, 0x61u8, 0x72u8, 0x18u8, 0x2Au8, 0x20u8, 0x01u8]
+	let putGolden: List[U8] = [
+		0x0Au8, 0x03u8, 0x66u8, 0x6Fu8, 0x6Fu8, 0x12u8, 0x03u8, 0x62u8, 0x61u8, 0x72u8, 0x18u8,
+		0x2Au8, 0x20u8, 0x01u8,
+	]
 	AssertCodecBytesEq(t, putWire, putGolden, "PutRequest golden")
 	match DecodePutRequest(putGolden, limits) {
 		.Ok(dec) => {
@@ -59,7 +62,9 @@ fun TestProtobufGoldenVectors(t: ^testing.Test) {
 	rOpts.limit = 10
 	rOpts.keysOnly = true
 	let rangeWire = EncodeRangeRequest(StrToBytes("a"), rOpts)
-	let rangeGolden: List[U8] = [0x0Au8, 0x01u8, 0x61u8, 0x12u8, 0x01u8, 0x62u8, 0x18u8, 0x0Au8, 0x40u8, 0x01u8]
+	let rangeGolden: List[U8] = [
+		0x0Au8, 0x01u8, 0x61u8, 0x12u8, 0x01u8, 0x62u8, 0x18u8, 0x0Au8, 0x40u8, 0x01u8,
+	]
 	AssertCodecBytesEq(t, rangeWire, rangeGolden, "RangeRequest golden")
 
 	// 3. mvccpb.KeyValue golden
@@ -72,7 +77,10 @@ fun TestProtobufGoldenVectors(t: ^testing.Test) {
 		lease: 7
 	}
 	let kvWire = EncodeKeyValue(kv)
-	let kvGolden: List[U8] = [0x0Au8, 0x01u8, 0x6Bu8, 0x10u8, 0x02u8, 0x18u8, 0x05u8, 0x20u8, 0x03u8, 0x2Au8, 0x01u8, 0x76u8, 0x30u8, 0x07u8]
+	let kvGolden: List[U8] = [
+		0x0Au8, 0x01u8, 0x6Bu8, 0x10u8, 0x02u8, 0x18u8, 0x05u8, 0x20u8, 0x03u8, 0x2Au8, 0x01u8,
+		0x76u8, 0x30u8, 0x07u8,
+	]
 	AssertCodecBytesEq(t, kvWire, kvGolden, "mvccpb.KeyValue golden")
 
 	// 4. LeaseGrantRequest{ TTL: 30 }
@@ -85,7 +93,10 @@ fun TestProtobufGoldenVectors(t: ^testing.Test) {
 	wOpts.startRevision = 5
 	wOpts.prevKv = true
 	let watchWire = EncodeWatchCreateRequest(StrToBytes("cfg/"), wOpts)
-	let watchGolden: List[U8] = [0x0Au8, 0x10u8, 0x0Au8, 0x04u8, 0x63u8, 0x66u8, 0x67u8, 0x2Fu8, 0x12u8, 0x04u8, 0x63u8, 0x66u8, 0x67u8, 0x30u8, 0x18u8, 0x05u8, 0x30u8, 0x01u8]
+	let watchGolden: List[U8] = [
+		0x0Au8, 0x10u8, 0x0Au8, 0x04u8, 0x63u8, 0x66u8, 0x67u8, 0x2Fu8, 0x12u8, 0x04u8, 0x63u8,
+		0x66u8, 0x67u8, 0x30u8, 0x18u8, 0x05u8, 0x30u8, 0x01u8,
+	]
 	AssertCodecBytesEq(t, watchWire, watchGolden, "WatchCreateRequest golden")
 	match DecodeWatchCreateRequest(watchGolden, limits) {
 		.Ok(wc) => {
@@ -123,8 +134,8 @@ fun TestDifferentialRoundTrip250Messages(t: ^testing.Test) {
 	var i: I64 = 0
 	for i < 250 {
 		seed = seed * 6364136223846793005u64 + 1442695040888963407u64
-		let rev = (seed >> 16u64 & 0xFFFFu64) as I64 + 1
-		let kLen = (seed >> 8u64 & 0x1Fu64) as I64 + 1
+		let rev = ((seed >> 16u64) & 0xFFFFu64) as I64 + 1
+		let kLen = ((seed >> 8u64) & 0x1Fu64) as I64 + 1
 		let keyBytes: List[U8] = List[U8].WithCapacity(kLen)
 		var j: I64 = 0
 		for j < kLen {
@@ -177,7 +188,19 @@ fun TestDifferentialRoundTrip250Messages(t: ^testing.Test) {
 @Test
 fun TestAdversarialEndpointsAndLimits(t: ^testing.Test) {
 	// Bad endpoints must return .InvalidConfig.
-	let badEndpoints: List[String] = ["", "   ", "ftp://127.0.0.1:2379", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:70000", "http://127.0.0.1:abc", "http://127.0.0.1:2379/extra", "http://127.0.0.1:2379\r\nX-Evil: 1", "http://[::1]", "http://a:b:2379"]
+	let badEndpoints: List[String] = [
+		"",
+		"   ",
+		"ftp://127.0.0.1:2379",
+		"http://127.0.0.1",
+		"http://127.0.0.1:0",
+		"http://127.0.0.1:70000",
+		"http://127.0.0.1:abc",
+		"http://127.0.0.1:2379/extra",
+		"http://127.0.0.1:2379\r\nX-Evil: 1",
+		"http://[::1]",
+		"http://a:b:2379",
+	]
 	var i: I64 = 0
 	for i < badEndpoints.Len() {
 		match ParseEndpoint(badEndpoints[i], false) {

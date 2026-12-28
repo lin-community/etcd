@@ -24,13 +24,26 @@ fun MapGrpcError(err: grpc.GrpcError, tlsContext: Bool) -> EtcdError {
 		.DeadlineExceeded => EtcdError.Timeout(msg)
 		.ResourceExhausted => EtcdError.LimitExceeded(msg)
 		.Unavailable => {
-			if IsTimeoutMessage(msg) { return EtcdError.Timeout(msg) }
-			if tlsContext || IsTlsMessage(msg) { return EtcdError.Tls(msg) }
+			if IsTimeoutMessage(msg) {
+				return EtcdError.Timeout(msg)
+			}
+			if tlsContext || IsTlsMessage(msg) {
+				return EtcdError.Tls(msg)
+			}
 			EtcdError.Network(msg)
 		}
 		_ => {
-			if IsTimeoutMessage(msg) { return EtcdError.Timeout(msg) }
-			EtcdError.RpcError(if msg.Len() > 0 { msg } else { err.status.Name() }, code)
+			if IsTimeoutMessage(msg) {
+				return EtcdError.Timeout(msg)
+			}
+			EtcdError.RpcError(
+				if msg.Len() > 0 {
+					msg
+				} else {
+					err.status.Name()
+				},
+				code,
+			)
 		}
 	}
 }
@@ -69,7 +82,11 @@ def EtcdClient {
 			gOpts.readTimeoutMs = cfg.timeoutMs
 			gOpts.writeTimeoutMs = cfg.timeoutMs
 		}
-		gOpts.connectTimeoutMs = if cfg.connectTimeoutMs > 0 { cfg.connectTimeoutMs } else { 5000 }
+		gOpts.connectTimeoutMs = if cfg.connectTimeoutMs > 0 {
+			cfg.connectTimeoutMs
+		} else {
+			5000
+		}
 		gOpts.tlsEnabled = parsed.tlsEnabled
 		gOpts.rootCaPem = cfg.rootCaPem
 		gOpts.serverName = cfg.serverName
@@ -171,7 +188,9 @@ def EtcdClient {
 	/// Fetches a single UTF-8 key, returning `.Some(kv)` if present or `.None` if absent.
 	pub fun Get(self, key: String) -> ?KvPair ! EtcdError {
 		let resp = try self.Range(StrToBytes(key), RangeOptions.Default())
-		if resp.kvs.Len() == 0 { return .Ok(.None) }
+		if resp.kvs.Len() == 0 {
+			return .Ok(.None)
+		}
 		.Ok(.Some(resp.kvs[0]))
 	}
 
@@ -227,7 +246,9 @@ def EtcdClient {
 		let reqBytes = EncodeLeaseGrantRequest(ttlSeconds, 0)
 		let respBytes = try self.CallUnary(METHOD_LEASE_GRANT, reqBytes)
 		let resp = try DecodeLeaseGrantResponse(respBytes, self.state.cfg.limits)
-		if resp.error.Len() > 0 { return .Err(EtcdError.RpcError(resp.error, 2)) }
+		if resp.error.Len() > 0 {
+			return .Err(EtcdError.RpcError(resp.error, 2))
+		}
 		.Ok(resp)
 	}
 
@@ -235,7 +256,9 @@ def EtcdClient {
 	///
 	/// Returns `.Err(EtcdError{ kind: .LeaseExpired, ... })` when the server responds with `TTL <= 0`.
 	pub fun KeepAliveOnce(self, leaseId: I64) -> LeaseKeepAliveResponse ! EtcdError {
-		if leaseId <= 0 { return .Err(EtcdError.InvalidConfig("leaseId must be > 0")) }
+		if leaseId <= 0 {
+			return .Err(EtcdError.InvalidConfig("leaseId must be > 0"))
+		}
 		let reqBytes = EncodeLeaseIdRequest(leaseId)
 		let respBytes = try self.CallClientStreamSingle(METHOD_LEASE_KEEP_ALIVE, reqBytes)
 		let resp = try DecodeLeaseKeepAliveResponse(respBytes, self.state.cfg.limits)
@@ -247,7 +270,9 @@ def EtcdClient {
 
 	/// Revokes `leaseId`, immediately expiring it and deleting all attached keys.
 	pub fun RevokeLease(self, leaseId: I64) -> LeaseRevokeResponse ! EtcdError {
-		if leaseId <= 0 { return .Err(EtcdError.InvalidConfig("leaseId must be > 0")) }
+		if leaseId <= 0 {
+			return .Err(EtcdError.InvalidConfig("leaseId must be > 0"))
+		}
 		let reqBytes = EncodeLeaseIdRequest(leaseId)
 		let respBytes = try self.CallUnary(METHOD_LEASE_REVOKE, reqBytes)
 		DecodeLeaseRevokeResponse(respBytes, self.state.cfg.limits)
@@ -274,7 +299,9 @@ def EtcdClient {
 		let parsed = self.state.parsed
 		ReleaseLock(mu)
 
-		if closed { return .Err(EtcdError.Network("etcd client is closed")) }
+		if closed {
+			return .Err(EtcdError.Network("etcd client is closed"))
+		}
 		OpenWatchStream(cfg, parsed, key, opts)
 	}
 

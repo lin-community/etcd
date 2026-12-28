@@ -122,7 +122,9 @@ def EtcdError {
 
 	/// Formats this error as `"etcd(<KIND>): <message>"`.
 	pub fun Format(self) -> String {
-		if self.message.Len() == 0 { return "etcd(" + self.kind.Name() + ")" }
+		if self.message.Len() == 0 {
+			return "etcd(" + self.kind.Name() + ")"
+		}
 		"etcd(" + self.kind.Name() + "): " + self.message
 	}
 }

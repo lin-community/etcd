@@ -12,7 +12,9 @@ import protobuf
 /// - Otherwise increments the rightmost byte `< 0xFF` and truncates trailing `0xFF` bytes.
 pub fun PrefixRangeEnd(prefix: List[U8]) -> List[U8] {
 	let n = prefix.Len()
-	if n == 0 { return [0u8] }
+	if n == 0 {
+		return [0u8]
+	}
 	var i = n - 1
 	for i >= 0 {
 		if prefix[i] < 0xFFu8 {
@@ -31,7 +33,9 @@ pub fun PrefixRangeEnd(prefix: List[U8]) -> List[U8] {
 /// Convenience helper computing `PrefixRangeEnd` directly from a UTF-8 `String` prefix.
 pub fun PrefixRangeEndStr(prefix: String) -> List[U8] {
 	let n = prefix.Len()
-	if n == 0 { return [0u8] }
+	if n == 0 {
+		return [0u8]
+	}
 	let raw = prefix.Bytes()
 	var i = n - 1
 	for i >= 0 {

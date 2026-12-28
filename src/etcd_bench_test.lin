@@ -6,20 +6,30 @@ import std.testing
 
 @Bench
 fun BenchEncodePutReq(b: ^testing.Bench) {
-	let keys: List[List[U8]] = [StrToBytes("/services/api/node-01"), StrToBytes("/services/db/primary"), StrToBytes("/config/feature/dark-mode"), StrToBytes("/locks/scheduler/tick-99")]
-	let vals: List[List[U8]] = [StrToBytes("10.0.0.11:8080"), StrToBytes("postgres://10.0.0.20:5432/prod"), StrToBytes("{\"enabled\":true,\"rollout\":50}"), StrToBytes("worker-42")]
+	let keys: List[List[U8]] = [
+		StrToBytes("/services/api/node-01"),
+		StrToBytes("/services/db/primary"),
+		StrToBytes("/config/feature/dark-mode"),
+		StrToBytes("/locks/scheduler/tick-99"),
+	]
+	let vals: List[List[U8]] = [
+		StrToBytes("10.0.0.11:8080"),
+		StrToBytes("postgres://10.0.0.20:5432/prod"),
+		StrToBytes(#"{"enabled":true,"rollout":50}"#),
+		StrToBytes("worker-42"),
+	]
 	var opts = PutOptions.Default()
 	opts.lease = 7587860224950504451
 	opts.prevKv = true
 	let idx = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let cur = *idx
 		*idx = cur + 1
 		let k = keys[cur & 3]
 		let v = vals[cur & 3]
 		let encoded = EncodePutRequest(k, v, opts)
 		b.Keep(encoded.Len())
-	})
+	}
 }
 
 @Bench
@@ -33,7 +43,7 @@ fun BenchDecodeRangeResp(b: ^testing.Bench) {
 		for j < 4 {
 			kvs.Push(KvPair{
 				key: StrToBytes("/services/node-" + s.ToString() + "-" + j.ToString())
-				value: StrToBytes("{\"host\":\"10.0." + s.ToString() + "." + j.ToString() + "\",\"port\":8080}")
+				value: StrToBytes(#"{"host":"10.0."# + s.ToString() + "." + j.ToString() + #"","port":8080}"#)
 				createRevision: 100 + j
 				modRevision: 200 + s * 10 + j
 				version: 3
@@ -56,7 +66,7 @@ fun BenchDecodeRangeResp(b: ^testing.Bench) {
 		s += 1
 	}
 	let idx = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let cur = *idx
 		*idx = cur + 1
 		let wire = samples[cur & 3]
@@ -64,20 +74,23 @@ fun BenchDecodeRangeResp(b: ^testing.Bench) {
 			.Ok(r) => b.Keep(r.kvs.Len() + r.header.revision)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchPrefixRangeEnd(b: ^testing.Bench) {
-	let prefixes: List[List[U8]] = [StrToBytes("/services/api/"), StrToBytes("/config/prod/v1/"), [0x61u8, 0xFFu8, 0xFFu8], [0xFFu8, 0xFFu8, 0xFFu8]]
+	let prefixes: List[List[U8]] = [
+		StrToBytes("/services/api/"), StrToBytes("/config/prod/v1/"), [0x61u8, 0xFFu8, 0xFFu8],
+		[0xFFu8, 0xFFu8, 0xFFu8],
+	]
 	let idx = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let cur = *idx
 		*idx = cur + 1
 		let p = prefixes[cur & 3]
 		let end = PrefixRangeEnd(p)
 		b.Keep(end.Len())
-	})
+	}
 }
 
 @When(BuildTarget.HAS_NET)
@@ -94,9 +107,11 @@ fun BenchLoopbackPutGet(b: ^testing.Bench) {
 		.Err(e) => panic ("bench connect failed: " + e.Format())
 	}
 	let keys: List[String] = ["bench/k0", "bench/k1", "bench/k2", "bench/k3"]
-	let vals: List[String] = ["payload-alpha-0001", "payload-beta-0002", "payload-gamma-0003", "payload-delta-0004"]
+	let vals: List[String] = [
+		"payload-alpha-0001", "payload-beta-0002", "payload-gamma-0003", "payload-delta-0004",
+	]
 	let idx = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let cur = *idx
 		*idx = cur + 1
 		let k = keys[cur & 3]
@@ -111,7 +126,7 @@ fun BenchLoopbackPutGet(b: ^testing.Bench) {
 			}
 		}
 		b.Keep(acc)
-	})
+	}
 	client.Close()
 	srv.Close()
 }

@@ -30,7 +30,12 @@ def EtcdMutex {
 	}
 
 	/// Creates an `EtcdMutex` guarding `key` with a custom `ownerValue` payload and `ttlSeconds` (`> 0`).
-	pub fun NewWithOwner(client: EtcdClient, key: String, ownerValue: String, ttlSeconds: I64) -> EtcdMutex ! EtcdError {
+	pub fun NewWithOwner(
+		client: EtcdClient,
+		key: String,
+		ownerValue: String,
+		ttlSeconds: I64,
+	) -> EtcdMutex ! EtcdError {
 		if key.Len() == 0 {
 			return .Err(EtcdError.InvalidConfig("mutex key must not be empty"))
 		}
@@ -125,7 +130,9 @@ def EtcdMutex {
 	/// Returns `.Ok(.())` if acquired, or `.Err(EtcdError{ kind: .LockHeld, ... })` if another holder owns the key.
 	pub fun TryLock(self) -> Unit ! EtcdError {
 		let res = try self.TryLockWithRevision()
-		if res.0 { return .Ok(.()) }
+		if res.0 {
+			return .Ok(.())
+		}
 		.Err(EtcdError.LockHeld("lock already held: " + self.state.key))
 	}
 
@@ -134,7 +141,9 @@ def EtcdMutex {
 		let start = time.Instant.Now()
 		for {
 			let attempt = try self.TryLockWithRevision()
-			if attempt.0 { return .Ok(.()) }
+			if attempt.0 {
+				return .Ok(.())
+			}
 			var waitMs: I64 = 100
 			if timeoutMs > 0 {
 				let rem = timeoutMs - start.Elapsed().AsMillis()
@@ -166,18 +175,26 @@ def EtcdMutex {
 							}
 						}
 						// Enforce >= 50ms socket timeout floor on Windows Winsock when budget allows.
-						let effWait = if stepWait < 50 && (timeoutMs == 0 || timeoutMs - start.Elapsed().AsMillis() >= 50) { 50 } else { stepWait }
+						let effWait = if stepWait < 50 && (timeoutMs == 0 || timeoutMs - start.Elapsed().AsMillis() >= 50) {
+							50
+						} else {
+							stepWait
+						}
 						match stream.NextEvent(effWait) {
 							.Ok(evOpt) => {
 								match evOpt {
 									.Some(ev) => {
-										if ev.eventType == .Delete { break }
+										if ev.eventType == .Delete {
+											break
+										}
 									}
 									.None => break
 								}
 							}
 							.Err(e) => {
-								if e.kind == .Timeout { break }
+								if e.kind == .Timeout {
+									break
+								}
 								stream.Cancel()
 								return .Err(e)
 							}
@@ -204,7 +221,9 @@ def EtcdMutex {
 		self.state.leaseId = 0
 		ReleaseLock(mu)
 
-		if !wasHeld { return .Ok(.()) }
+		if !wasHeld {
+			return .Ok(.())
+		}
 
 		var firstErr: ?EtcdError = .None
 		if let .Err(e) = self.state.client.Delete(self.state.key) {

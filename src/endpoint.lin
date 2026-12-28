@@ -13,7 +13,9 @@ fun HasControlOrSpace(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b <= 0x20u8 || b == 0x7Fu8 { return true }
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -23,7 +25,9 @@ fun HasCrLfOrNul(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b == 0u8 || b == b'\r' || b == b'\n' { return true }
+		if b == 0u8 || b == b'\r' || b == b'\n' {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -52,7 +56,9 @@ fun ParsePortDigits(s: String) -> I64 ! EtcdError {
 fun FindSubstring(haystack: String, needle: String) -> I64 {
 	let hLen = haystack.Len()
 	let nLen = needle.Len()
-	if nLen == 0 || nLen > hLen { return -1 }
+	if nLen == 0 || nLen > hLen {
+		return -1
+	}
 	var i: I64 = 0
 	for i + nLen <= hLen {
 		var matched = true
@@ -64,7 +70,9 @@ fun FindSubstring(haystack: String, needle: String) -> I64 {
 			}
 			j += 1
 		}
-		if matched { return i }
+		if matched {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -183,6 +191,8 @@ pub fun StrToBytes(s: String) -> List[U8] {
 
 /// Converts a `List[U8]` into a `String` (zero-copy slice conversion).
 pub fun BytesToStr(bs: List[U8]) -> String {
-	if bs.Len() == 0 { return "" }
+	if bs.Len() == 0 {
+		return ""
+	}
 	String.FromBytes(bs.AsSlice())
 }

@@ -287,7 +287,11 @@ pub fun EncodeWatchCreateRequest(key: List[U8], opts: WatchOptions) -> List[U8] 
 	if key.Len() > 0 {
 		createW.WriteBytesField(1 as I32, key)
 	}
-	let rangeEnd = if opts.prefix { PrefixRangeEnd(key) } else { opts.rangeEnd }
+	let rangeEnd = if opts.prefix {
+		PrefixRangeEnd(key)
+	} else {
+		opts.rangeEnd
+	}
 	if rangeEnd.Len() > 0 {
 		createW.WriteBytesField(2 as I32, rangeEnd)
 	}
@@ -393,7 +397,11 @@ pub fun EncodeWatchEvent(ev: WatchEvent) -> List[U8] {
 	w.Bytes()
 }
 
-fun DecodeWatchEventReader(var r: protobuf.ProtoReader, watchId: I64, header: ResponseHeader) -> WatchEvent ! EtcdError {
+fun DecodeWatchEventReader(
+	var r: protobuf.ProtoReader,
+	watchId: I64,
+	header: ResponseHeader,
+) -> WatchEvent ! EtcdError {
 	var evType: WatchEventType = .Put
 	var kv = KvPair.Empty()
 	var prevKv: ?KvPair = .None

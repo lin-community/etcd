@@ -38,21 +38,35 @@ fun MockCompareBytes(a: List[U8], b: List[U8]) -> I64 {
 	let n = if a.Len() < b.Len() { a.Len() } else { b.Len() }
 	var i: I64 = 0
 	for i < n {
-		if a[i] < b[i] { return -1 }
-		if a[i] > b[i] { return 1 }
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
 		i += 1
 	}
-	if a.Len() < b.Len() { return -1 }
-	if a.Len() > b.Len() { return 1 }
+	if a.Len() < b.Len() {
+		return -1
+	}
+	if a.Len() > b.Len() {
+		return 1
+	}
 	0
 }
 
 fun MockKeyInRange(k: List[U8], start: List[U8], rangeEnd: List[U8]) -> Bool {
-	if rangeEnd.Len() == 0 { return MockCompareBytes(k, start) == 0 }
+	if rangeEnd.Len() == 0 {
+		return MockCompareBytes(k, start) == 0
+	}
 	let cmpStart = MockCompareBytes(k, start)
-	if cmpStart < 0 { return false }
+	if cmpStart < 0 {
+		return false
+	}
 	// etcd sentinel: rangeEnd == [0x00] means unbounded upper end.
-	if rangeEnd.Len() == 1 && rangeEnd[0] == 0u8 { return true }
+	if rangeEnd.Len() == 1 && rangeEnd[0] == 0u8 {
+		return true
+	}
 	MockCompareBytes(k, rangeEnd) < 0
 }
 
@@ -137,7 +151,12 @@ fun MockEvalRangeLocked(st: ^MockEtcdState, key: List[U8], opts: RangeOptions) -
 	}
 }
 
-fun MockEvalPutLocked(st: ^MockEtcdState, key: List[U8], value: List[U8], opts: PutOptions) -> PutResponse ! grpc.GrpcError {
+fun MockEvalPutLocked(
+	st: ^MockEtcdState,
+	key: List[U8],
+	value: List[U8],
+	opts: PutOptions,
+) -> PutResponse ! grpc.GrpcError {
 	if opts.lease != 0 && !st.leases.Has(opts.lease) {
 		return .Err(grpc.GrpcError.NotFound("etcdserver: requested lease not found"))
 	}
@@ -465,7 +484,13 @@ fun MockRemoveWatcher(st: ^MockEtcdState, watchId: I64) {
 	ReleaseLock(mu)
 }
 
-fun MockServeWatchStream(var conn: grpc.H2Conn, st: ^MockEtcdState, sid: U32, hdrs: List[grpc.HpackHeader], initBody: List[U8]) {
+fun MockServeWatchStream(
+	var conn: grpc.H2Conn,
+	st: ^MockEtcdState,
+	sid: U32,
+	hdrs: List[grpc.HpackHeader],
+	initBody: List[U8],
+) {
 	let md = grpc.Metadata.FromHpackHeaders(hdrs)
 	let mu = st.mu
 	AcquireLock(mu)
@@ -485,7 +510,7 @@ fun MockServeWatchStream(var conn: grpc.H2Conn, st: ^MockEtcdState, sid: U32, hd
 	}
 
 	// Read DATA until we have the full 5-byte length-prefixed WatchCreateRequest frame.
-	var buf = MockCopyBytes(initBody)
+	let buf = MockCopyBytes(initBody)
 	for buf.Len() < 5 || buf.Len() < 5 + ReadBeU32(buf, 1) {
 		match conn.ReadEvent() {
 			.Ok(ev) => {
@@ -540,7 +565,8 @@ fun MockServeWatchStream(var conn: grpc.H2Conn, st: ^MockEtcdState, sid: U32, hd
 		var hi: I64 = 0
 		for hi < st.history.Len() {
 			let hev = st.history[hi]
-			if hev.header.revision >= watchCreate.startRevision && MockKeyInRange(hev.kv.key, watchCreate.key, watchCreate.rangeEnd) {
+			if hev.header.revision >= watchCreate.startRevision &&
+					MockKeyInRange(hev.kv.key, watchCreate.key, watchCreate.rangeEnd) {
 				var copyEv = hev
 				copyEv.watchId = wid
 				if !watchCreate.prevKv {
@@ -561,7 +587,10 @@ fun MockServeWatchStream(var conn: grpc.H2Conn, st: ^MockEtcdState, sid: U32, hd
 	ReleaseLock(mu)
 
 	// Send initial response HEADERS (endStream=false).
-	let respHdrs: List[grpc.HpackHeader] = [grpc.HpackHeader.New(":status", "200"), grpc.HpackHeader.New("content-type", grpc.GRPC_CONTENT_TYPE)]
+	let respHdrs: List[grpc.HpackHeader] = [
+		grpc.HpackHeader.New(":status", "200"),
+		grpc.HpackHeader.New("content-type", grpc.GRPC_CONTENT_TYPE),
+	]
 	if let .Err(_) = conn.SendHeaders(sid, respHdrs, false) {
 		MockRemoveWatcher(st, wid)
 		conn.Close()
@@ -623,7 +652,9 @@ fun MockServeWatchStream(var conn: grpc.H2Conn, st: ^MockEtcdState, sid: U32, hd
 				AcquireLock(mu)
 				let stop = st.stopped
 				ReleaseLock(mu)
-				if stop { break }
+				if stop {
+					break
+				}
 			}
 			.Closed => break
 		}
@@ -640,7 +671,9 @@ struct MockPendingReq {
 fun MockFindHeader(hdrs: List[grpc.HpackHeader], name: String) -> String {
 	var i: I64 = 0
 	for i < hdrs.Len() {
-		if hdrs[i].name == name { return hdrs[i].value }
+		if hdrs[i].name == name {
+			return hdrs[i].value
+		}
 		i += 1
 	}
 	""
@@ -674,7 +707,7 @@ fun MockServeConn(var conn: grpc.H2Conn, st: ^MockEtcdState) {
 					}
 					.Data(sid, chunk, endStream) => {
 						if let .Some(p0) = pending.Get(sid) {
-							var p = p0
+							let p = p0
 							if chunk.Len() > 0 {
 								p.body.AppendSlice(chunk.AsSlice())
 							}
@@ -758,7 +791,9 @@ fun StartMockEtcdServer(useTls: Bool, requiredAuth: String) -> MockEtcdServer ! 
 					AcquireLock(st.mu)
 					let stop = st.stopped
 					ReleaseLock(st.mu)
-					if stop { break }
+					if stop {
+						break
+					}
 					continue
 				}
 			}
@@ -775,7 +810,9 @@ fun StartMockEtcdServer(useTls: Bool, requiredAuth: String) -> MockEtcdServer ! 
 
 def MockEtcdServer {
 	fun Endpoint(self) -> String {
-		if self.certPem.Len() > 0 { return "https://127.0.0.1:" + self.port.ToString() }
+		if self.certPem.Len() > 0 {
+			return "https://127.0.0.1:" + self.port.ToString()
+		}
 		"http://127.0.0.1:" + self.port.ToString()
 	}
 

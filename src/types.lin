@@ -136,11 +136,7 @@ pub enum WatchEventType {
 def WatchEventType {
 	/// Converts wire enum integer (`0` = PUT, `1` = DELETE) into `WatchEventType`.
 	pub fun FromI32(raw: I32) -> WatchEventType {
-		if raw == 1 as I32 {
-			.Delete
-		} else {
-			.Put
-		}
+		if raw == 1 as I32 { .Delete } else { .Put }
 	}
 
 	/// Converts `WatchEventType` to its protobuf wire enum value.
