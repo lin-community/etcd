@@ -1,5 +1,7 @@
 # etcd
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin etcd v3 client over HTTP/2 and gRPC for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 Built on `lin-community/grpc`, `lin-community/protobuf`, and `lin-community/tls` with zero FFI, zero `unsafe`, strict TLS 1.3 certificate verification by default, pre-allocation message budgets (`EtcdLimits`), non-blocking incremental `WatchStream` directly on `H2Conn` (anti-deadlock P8), and an atomic Lease + `Txn` CAS distributed `EtcdMutex`.
@@ -18,7 +20,7 @@ Built on `lin-community/grpc`, `lin-community/protobuf`, and `lin-community/tls`
 
 ```toml
 [dependencies]
-"lin-community/etcd" = ">=0.1.0"
+"lin-community/etcd" = ">=0.1.2"
 ```
 
 ```bash

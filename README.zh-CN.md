@@ -1,5 +1,7 @@
 # etcd
 
+[English](README.md) | 简体中文
+
 面向 [Lin](https://github.com/linlang-dev/lin) 编程语言的纯 Lin etcd v3 gRPC/HTTP2 客户端。
 
 基于纯 Lin 注册表依赖 `lin-community/grpc`、`lin-community/protobuf` 与 `lin-community/tls` 实现，零 FFI、零 `unsafe`，默认严格校验 TLS 1.3 证书与主机名，内置分配前预算限制（`EtcdLimits`）、直接构建在 `H2Conn` 上的防死锁长连增量 `WatchStream`（P8）以及基于 Lease + `Txn` CAS 的分布式原子锁 `EtcdMutex`。
@@ -18,7 +20,7 @@
 
 ```toml
 [dependencies]
-"lin-community/etcd" = ">=0.1.0"
+"lin-community/etcd" = ">=0.1.2"
 ```
 
 ```bash
