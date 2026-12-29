@@ -4,6 +4,34 @@
 
 import protobuf
 
+@NoGC
+fun PrefixRangeEndIndex(bs: Slice[U8]) -> I64 {
+	var i = bs.Len() - 1
+	for i >= 0 {
+		if bs[i] < 0xFFu8 {
+			return i
+		}
+		i -= 1
+	}
+	-1
+}
+
+/// Computes the exclusive upper bound `range_end` for an etcd v3 prefix query into `out`
+/// (clearing `out` first) with zero allocations when `out` has sufficient capacity.
+pub fun PrefixRangeEndInto(prefix: Slice[U8], out: List[U8]) {
+	out.Clear()
+	let idx = PrefixRangeEndIndex(prefix)
+	if idx < 0 {
+		out.Push(0u8)
+		return
+	}
+	out.Reserve(idx + 1)
+	if idx > 0 {
+		out.AppendSlice(prefix[0..idx])
+	}
+	out.Push(prefix[idx] + 1u8)
+}
+
 /// Computes the exclusive upper bound `range_end` for an etcd v3 prefix query.
 ///
 /// Mirrors official etcd `GetPrefixRangeEnd`:
@@ -11,45 +39,32 @@ import protobuf
 /// - All-`0xFF` prefix returns `[0x00]` (unbounded upper end).
 /// - Otherwise increments the rightmost byte `< 0xFF` and truncates trailing `0xFF` bytes.
 pub fun PrefixRangeEnd(prefix: List[U8]) -> List[U8] {
-	let n = prefix.Len()
-	if n == 0 {
+	let bs = prefix.AsSlice()
+	let idx = PrefixRangeEndIndex(bs)
+	if idx < 0 {
 		return [0u8]
 	}
-	var i = n - 1
-	for i >= 0 {
-		if prefix[i] < 0xFFu8 {
-			let out: List[U8] = List[U8].WithCapacity(i + 1)
-			if i > 0 {
-				out.AppendSlice(prefix[0..i])
-			}
-			out.Push((prefix[i] as I64 + 1) as U8)
-			return out
-		}
-		i -= 1
+	let out: List[U8] = List[U8].WithCapacity(idx + 1)
+	if idx > 0 {
+		out.AppendSlice(bs[0..idx])
 	}
-	[0u8]
+	out.Push(bs[idx] + 1u8)
+	out
 }
 
 /// Convenience helper computing `PrefixRangeEnd` directly from a UTF-8 `String` prefix.
 pub fun PrefixRangeEndStr(prefix: String) -> List[U8] {
-	let n = prefix.Len()
-	if n == 0 {
+	let bs = prefix.Bytes()
+	let idx = PrefixRangeEndIndex(bs)
+	if idx < 0 {
 		return [0u8]
 	}
-	let raw = prefix.Bytes()
-	var i = n - 1
-	for i >= 0 {
-		if raw[i] < 0xFFu8 {
-			let out: List[U8] = List[U8].WithCapacity(i + 1)
-			if i > 0 {
-				out.AppendSlice(raw[0..i])
-			}
-			out.Push((raw[i] as I64 + 1) as U8)
-			return out
-		}
-		i -= 1
+	let out: List[U8] = List[U8].WithCapacity(idx + 1)
+	if idx > 0 {
+		out.AppendSlice(bs[0..idx])
 	}
-	[0u8]
+	out.Push(bs[idx] + 1u8)
+	out
 }
 
 fun MapProtoErr(e: protobuf.ProtoError) -> EtcdError {
@@ -63,26 +78,400 @@ fun CheckMsgSize(len: I64, limits: EtcdLimits, label: String) -> Unit ! EtcdErro
 	.Ok(.())
 }
 
+fun CheckMsgSizeSuffix(len: I64, limits: EtcdLimits, method: String, suffix: String) -> Unit ! EtcdError {
+	if len > limits.maxMessageBytes {
+		return .Err(EtcdError.LimitExceeded(method + suffix + " size " + len.ToString() + " exceeds maxMessageBytes " + limits.maxMessageBytes.ToString()))
+	}
+	.Ok(.())
+}
+
+// ============================================================================
+// Direct Zero-Overhead Protobuf3 Wire Primitives (Safe Pure Lin)
+// ============================================================================
+
+@NoGC
+fun VarintLenU64(v: U64) -> I64 {
+	if v < (1u64 << 7u64) {
+		return 1
+	}
+	if v < (1u64 << 14u64) {
+		return 2
+	}
+	if v < (1u64 << 21u64) {
+		return 3
+	}
+	if v < (1u64 << 28u64) {
+		return 4
+	}
+	if v < (1u64 << 35u64) {
+		return 5
+	}
+	if v < (1u64 << 42u64) {
+		return 6
+	}
+	if v < (1u64 << 49u64) {
+		return 7
+	}
+	if v < (1u64 << 56u64) {
+		return 8
+	}
+	if v < (1u64 << 63u64) {
+		return 9
+	}
+	10
+}
+
+fun AppendVarintU64(out: List[U8], value: U64) {
+	if value < 0x80u64 {
+		out.Push(value as U8)
+		return
+	}
+	var buf = Array[U8, 10].Zero()
+	var v = value
+	var i: I64 = 0
+	for v >= 0x80u64 {
+		buf[i] = ((v & 0x7Fu64) | 0x80u64) as U8
+		v = v >> 7u64
+		i += 1
+	}
+	buf[i] = v as U8
+	out.AppendSlice(buf.AsSlice()[0..i + 1])
+}
+
+fun AppendBytesField(out: List[U8], tag: U8, data: Slice[U8]) {
+	out.Push(tag)
+	AppendVarintU64(out, data.Len() as U64)
+	if data.Len() > 0 {
+		out.AppendSlice(data)
+	}
+}
+
+fun AppendVarintField(out: List[U8], tag: U8, value: U64) {
+	out.Push(tag)
+	AppendVarintU64(out, value)
+}
+
+fun AppendBoolTrueField(out: List[U8], tag: U8) {
+	out.Push(tag)
+	out.Push(1u8)
+}
+
+struct WireVarint {
+	val: U64
+	next: I64
+	ok: Bool
+}
+
+@NoGC
+fun ReadVarintBounded(data: Slice[U8], pos: I64, end: I64) -> WireVarint {
+	if pos >= end {
+		return WireVarint{ val: 0u64; next: pos; ok: false }
+	}
+	let b0 = data[pos]
+	if b0 < 0x80u8 {
+		return WireVarint{ val: b0 as U64; next: pos + 1; ok: true }
+	}
+	var acc: U64 = (b0 & 0x7Fu8) as U64
+	var p = pos + 1
+	var shift: U64 = 7u64
+	var count: I64 = 1
+	for p < end && count < 10 {
+		let b = data[p]
+		if count == 9 && b > 1u8 {
+			return WireVarint{ val: 0u64; next: pos; ok: false }
+		}
+		acc = acc | (((b & 0x7Fu8) as U64) << shift)
+		p += 1
+		count += 1
+		if b < 0x80u8 {
+			return WireVarint{ val: acc; next: p; ok: true }
+		}
+		shift += 7u64
+	}
+	WireVarint{ val: 0u64; next: pos; ok: false }
+}
+
+@NoGC
+fun SkipWireField(data: Slice[U8], pos: I64, end: I64, wireType: U64) -> I64 {
+	if wireType == 0u64 {
+		let r = ReadVarintBounded(data, pos, end)
+		return if r.ok { r.next } else { -1 }
+	}
+	if wireType == 1u64 {
+		return if end - pos >= 8 { pos + 8 } else { -1 }
+	}
+	if wireType == 2u64 {
+		let lr = ReadVarintBounded(data, pos, end)
+		if !lr.ok || lr.val > (end - lr.next) as U64 {
+			return -1
+		}
+		return lr.next + lr.val as I64
+	}
+	if wireType == 5u64 {
+		return if end - pos >= 4 { pos + 4 } else { -1 }
+	}
+	-1
+}
+
+fun CopySliceToList(data: Slice[U8], start: I64, end: I64) -> List[U8] {
+	let len = end - start
+	if len <= 0 {
+		return []
+	}
+	let out = List[U8].WithCapacity(len)
+	out.AppendSlice(data[start..end])
+	out
+}
+
+@NoGC
+fun ResponseHeaderWireSize(h: ResponseHeader) -> I64 {
+	var sz: I64 = 0
+	if h.clusterId != 0u64 {
+		sz += 1 + VarintLenU64(h.clusterId)
+	}
+	if h.memberId != 0u64 {
+		sz += 1 + VarintLenU64(h.memberId)
+	}
+	if h.revision != 0 {
+		sz += 1 + VarintLenU64(h.revision as U64)
+	}
+	if h.raftTerm != 0u64 {
+		sz += 1 + VarintLenU64(h.raftTerm)
+	}
+	sz
+}
+
+fun AppendResponseHeaderRaw(out: List[U8], h: ResponseHeader) {
+	if h.clusterId != 0u64 {
+		AppendVarintField(out, 0x08u8, h.clusterId)
+	}
+	if h.memberId != 0u64 {
+		AppendVarintField(out, 0x10u8, h.memberId)
+	}
+	if h.revision != 0 {
+		AppendVarintField(out, 0x18u8, h.revision as U64)
+	}
+	if h.raftTerm != 0u64 {
+		AppendVarintField(out, 0x20u8, h.raftTerm)
+	}
+}
+
+fun KeyValueWireSize(kv: KvPair) -> I64 {
+	var sz: I64 = 0
+	let kLen = kv.key.Len()
+	if kLen > 0 {
+		sz += 1 + VarintLenU64(kLen as U64) + kLen
+	}
+	if kv.createRevision != 0 {
+		sz += 1 + VarintLenU64(kv.createRevision as U64)
+	}
+	if kv.modRevision != 0 {
+		sz += 1 + VarintLenU64(kv.modRevision as U64)
+	}
+	if kv.version != 0 {
+		sz += 1 + VarintLenU64(kv.version as U64)
+	}
+	let vLen = kv.value.Len()
+	if vLen > 0 {
+		sz += 1 + VarintLenU64(vLen as U64) + vLen
+	}
+	if kv.lease != 0 {
+		sz += 1 + VarintLenU64(kv.lease as U64)
+	}
+	sz
+}
+
+fun AppendKeyValueRaw(out: List[U8], kv: KvPair) {
+	if kv.key.Len() > 0 {
+		AppendBytesField(out, 0x0Au8, kv.key.AsSlice())
+	}
+	if kv.createRevision != 0 {
+		AppendVarintField(out, 0x10u8, kv.createRevision as U64)
+	}
+	if kv.modRevision != 0 {
+		AppendVarintField(out, 0x18u8, kv.modRevision as U64)
+	}
+	if kv.version != 0 {
+		AppendVarintField(out, 0x20u8, kv.version as U64)
+	}
+	if kv.value.Len() > 0 {
+		AppendBytesField(out, 0x2Au8, kv.value.AsSlice())
+	}
+	if kv.lease != 0 {
+		AppendVarintField(out, 0x30u8, kv.lease as U64)
+	}
+}
+
+fun DecodeResponseHeaderSlice(data: Slice[U8], start: I64, end: I64) -> ResponseHeader ! EtcdError {
+	var h = ResponseHeader.Empty()
+	var pos = start
+	for pos < end {
+		let tr = ReadVarintBounded(data, pos, end)
+		if !tr.ok || tr.val == 0u64 {
+			return .Err(EtcdError.RpcError("protobuf decode error: invalid tag in ResponseHeader", 13))
+		}
+		pos = tr.next
+		let fieldNum = tr.val >> 3u64
+		let wireType = tr.val & 7u64
+		if fieldNum == 1u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for cluster_id", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated cluster_id", 13))
+			}
+			h.clusterId = vr.val
+			pos = vr.next
+		} else if fieldNum == 2u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for member_id", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated member_id", 13))
+			}
+			h.memberId = vr.val
+			pos = vr.next
+		} else if fieldNum == 3u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for revision", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated revision", 13))
+			}
+			h.revision = vr.val as I64
+			pos = vr.next
+		} else if fieldNum == 4u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for raft_term", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated raft_term", 13))
+			}
+			h.raftTerm = vr.val
+			pos = vr.next
+		} else {
+			let next = SkipWireField(data, pos, end, wireType)
+			if next < 0 {
+				return .Err(EtcdError.RpcError("protobuf decode error: malformed skipped field in ResponseHeader", 13))
+			}
+			pos = next
+		}
+	}
+	.Ok(h)
+}
+
+fun DecodeKeyValueSlice(data: Slice[U8], start: I64, end: I64) -> KvPair ! EtcdError {
+	var keyStart: I64 = 0
+	var keyEnd: I64 = 0
+	var valStart: I64 = 0
+	var valEnd: I64 = 0
+	var createRev: I64 = 0
+	var modRev: I64 = 0
+	var ver: I64 = 0
+	var lease: I64 = 0
+	var pos = start
+	for pos < end {
+		let tr = ReadVarintBounded(data, pos, end)
+		if !tr.ok || tr.val == 0u64 {
+			return .Err(EtcdError.RpcError("protobuf decode error: invalid tag in KeyValue", 13))
+		}
+		pos = tr.next
+		let fieldNum = tr.val >> 3u64
+		let wireType = tr.val & 7u64
+		if fieldNum == 1u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for key", 13))
+			}
+			let lr = ReadVarintBounded(data, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated key", 13))
+			}
+			keyStart = lr.next
+			keyEnd = lr.next + lr.val as I64
+			pos = keyEnd
+		} else if fieldNum == 2u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for create_revision", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated create_revision", 13))
+			}
+			createRev = vr.val as I64
+			pos = vr.next
+		} else if fieldNum == 3u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for mod_revision", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated mod_revision", 13))
+			}
+			modRev = vr.val as I64
+			pos = vr.next
+		} else if fieldNum == 4u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for version", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated version", 13))
+			}
+			ver = vr.val as I64
+			pos = vr.next
+		} else if fieldNum == 5u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for value", 13))
+			}
+			let lr = ReadVarintBounded(data, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated value", 13))
+			}
+			valStart = lr.next
+			valEnd = lr.next + lr.val as I64
+			pos = valEnd
+		} else if fieldNum == 6u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for lease", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated lease", 13))
+			}
+			lease = vr.val as I64
+			pos = vr.next
+		} else {
+			let next = SkipWireField(data, pos, end, wireType)
+			if next < 0 {
+				return .Err(EtcdError.RpcError("protobuf decode error: malformed skipped field in KeyValue", 13))
+			}
+			pos = next
+		}
+	}
+	.Ok(KvPair{
+		key: CopySliceToList(data, keyStart, keyEnd)
+		value: CopySliceToList(data, valStart, valEnd)
+		createRevision: createRev
+		modRevision: modRev
+		version: ver
+		lease: lease
+	})
+}
+
 // ============================================================================
 // ResponseHeader & mvccpb.KeyValue
 // ============================================================================
 
 /// Encodes an `etcdserverpb.ResponseHeader`.
 pub fun EncodeResponseHeader(h: ResponseHeader) -> List[U8] {
-	var w = protobuf.ProtoWriter.New()
-	if h.clusterId != 0u64 {
-		w.WriteUInt64Field(1 as I32, h.clusterId)
-	}
-	if h.memberId != 0u64 {
-		w.WriteUInt64Field(2 as I32, h.memberId)
-	}
-	if h.revision != 0 {
-		w.WriteInt64Field(3 as I32, h.revision)
-	}
-	if h.raftTerm != 0u64 {
-		w.WriteUInt64Field(4 as I32, h.raftTerm)
-	}
-	w.Bytes()
+	let sz = ResponseHeaderWireSize(h)
+	let out = List[U8].WithCapacity(sz)
+	AppendResponseHeaderRaw(out, h)
+	out
 }
 
 /// Decodes an `etcdserverpb.ResponseHeader` from a bounded `ProtoReader`.
@@ -130,26 +519,10 @@ pub fun DecodeResponseHeaderReader(var r: protobuf.ProtoReader) -> ResponseHeade
 
 /// Encodes a `mvccpb.KeyValue`.
 pub fun EncodeKeyValue(kv: KvPair) -> List[U8] {
-	var w = protobuf.ProtoWriter.New()
-	if kv.key.Len() > 0 {
-		w.WriteBytesField(1 as I32, kv.key)
-	}
-	if kv.createRevision != 0 {
-		w.WriteInt64Field(2 as I32, kv.createRevision)
-	}
-	if kv.modRevision != 0 {
-		w.WriteInt64Field(3 as I32, kv.modRevision)
-	}
-	if kv.version != 0 {
-		w.WriteInt64Field(4 as I32, kv.version)
-	}
-	if kv.value.Len() > 0 {
-		w.WriteBytesField(5 as I32, kv.value)
-	}
-	if kv.lease != 0 {
-		w.WriteInt64Field(6 as I32, kv.lease)
-	}
-	w.Bytes()
+	let sz = KeyValueWireSize(kv)
+	let out = List[U8].WithCapacity(sz)
+	AppendKeyValueRaw(out, kv)
+	out
 }
 
 /// Decodes a `mvccpb.KeyValue` from a bounded `ProtoReader`.
@@ -211,35 +584,137 @@ pub fun DecodeKeyValueReader(var r: protobuf.ProtoReader) -> KvPair ! EtcdError 
 // KV: Range / Put / DeleteRange
 // ============================================================================
 
-/// Encodes an `etcdserverpb.RangeRequest`.
-pub fun EncodeRangeRequest(key: List[U8], opts: RangeOptions) -> List[U8] {
-	var w = protobuf.ProtoWriter.New()
+/// Encodes an `etcdserverpb.RangeRequest` into `out` (clearing `out` first).
+pub fun EncodeRangeRequestInto(key: Slice[U8], opts: RangeOptions, out: List[U8]) {
+	out.Clear()
+	let cap = key.Len() + opts.rangeEnd.Len() + 32
+	out.Reserve(cap)
 	if key.Len() > 0 {
-		w.WriteBytesField(1 as I32, key)
+		AppendBytesField(out, 0x0Au8, key)
 	}
 	if opts.rangeEnd.Len() > 0 {
-		w.WriteBytesField(2 as I32, opts.rangeEnd)
+		AppendBytesField(out, 0x12u8, opts.rangeEnd.AsSlice())
 	}
 	if opts.limit != 0 {
-		w.WriteInt64Field(3 as I32, opts.limit)
+		AppendVarintField(out, 0x18u8, opts.limit as U64)
 	}
 	if opts.revision != 0 {
-		w.WriteInt64Field(4 as I32, opts.revision)
+		AppendVarintField(out, 0x20u8, opts.revision as U64)
 	}
 	if opts.keysOnly {
-		w.WriteBoolField(8 as I32, true)
+		AppendBoolTrueField(out, 0x40u8)
 	}
 	if opts.countOnly {
-		w.WriteBoolField(9 as I32, true)
+		AppendBoolTrueField(out, 0x48u8)
 	}
-	w.Bytes()
+}
+
+/// Encodes an `etcdserverpb.RangeRequest`.
+pub fun EncodeRangeRequest(key: List[U8], opts: RangeOptions) -> List[U8] {
+	let out = List[U8].WithCapacity(key.Len() + opts.rangeEnd.Len() + 32)
+	EncodeRangeRequestInto(key.AsSlice(), opts, out)
+	out
 }
 
 /// Decodes an `etcdserverpb.RangeRequest` into `(key, RangeOptions)`.
 pub fun DecodeRangeRequest(data: List[U8], limits: EtcdLimits) -> struct(List[U8], RangeOptions) ! EtcdError {
 	try CheckMsgSize(data.Len(), limits, "RangeRequest")
-	var r = protobuf.ProtoReader.New(data)
-	DecodeRangeRequestReader(var r)
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var keyStart: I64 = 0
+	var keyEnd: I64 = 0
+	var rangeStart: I64 = 0
+	var rangeEnd: I64 = 0
+	var limit: I64 = 0
+	var revision: I64 = 0
+	var keysOnly = false
+	var countOnly = false
+	var pos: I64 = 0
+	for pos < end {
+		let tr = ReadVarintBounded(bs, pos, end)
+		if !tr.ok || tr.val == 0u64 {
+			return .Err(EtcdError.RpcError("protobuf decode error: invalid tag in RangeRequest", 13))
+		}
+		pos = tr.next
+		let fieldNum = tr.val >> 3u64
+		let wireType = tr.val & 7u64
+		if fieldNum == 1u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeRequest.key", 13))
+			}
+			let lr = ReadVarintBounded(bs, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeRequest.key", 13))
+			}
+			keyStart = lr.next
+			keyEnd = lr.next + lr.val as I64
+			pos = keyEnd
+		} else if fieldNum == 2u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeRequest.range_end", 13))
+			}
+			let lr = ReadVarintBounded(bs, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeRequest.range_end", 13))
+			}
+			rangeStart = lr.next
+			rangeEnd = lr.next + lr.val as I64
+			pos = rangeEnd
+		} else if fieldNum == 3u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeRequest.limit", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeRequest.limit", 13))
+			}
+			limit = vr.val as I64
+			pos = vr.next
+		} else if fieldNum == 4u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeRequest.revision", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeRequest.revision", 13))
+			}
+			revision = vr.val as I64
+			pos = vr.next
+		} else if fieldNum == 8u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeRequest.keys_only", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeRequest.keys_only", 13))
+			}
+			keysOnly = vr.val != 0u64
+			pos = vr.next
+		} else if fieldNum == 9u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeRequest.count_only", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeRequest.count_only", 13))
+			}
+			countOnly = vr.val != 0u64
+			pos = vr.next
+		} else {
+			let next = SkipWireField(bs, pos, end, wireType)
+			if next < 0 {
+				return .Err(EtcdError.RpcError("protobuf decode error: malformed field in RangeRequest", 13))
+			}
+			pos = next
+		}
+	}
+	.Ok(.(CopySliceToList(bs, keyStart, keyEnd), RangeOptions{
+		rangeEnd: CopySliceToList(bs, rangeStart, rangeEnd)
+		limit: limit
+		revision: revision
+		keysOnly: keysOnly
+		countOnly: countOnly
+	}))
 }
 
 fun DecodeRangeRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], RangeOptions) ! EtcdError {
@@ -297,32 +772,135 @@ fun DecodeRangeRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], Ra
 	.Ok(.(key, opts))
 }
 
-/// Encodes an `etcdserverpb.RangeResponse`.
-pub fun EncodeRangeResponse(resp: RangeResponse) -> List[U8] {
-	var w = protobuf.ProtoWriter.New()
-	let hdr = EncodeResponseHeader(resp.header)
-	if hdr.Len() > 0 {
-		w.WriteMessageField(1 as I32, hdr)
+/// Encodes an `etcdserverpb.RangeResponse` into `out` (clearing `out` first) with zero sub-message allocations.
+pub fun EncodeRangeResponseInto(resp: RangeResponse, out: List[U8]) {
+	out.Clear()
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	var totalSz: I64 = if hdrSz > 0 {
+		1 + VarintLenU64(hdrSz as U64) + hdrSz
+	} else {
+		0
 	}
 	var i: I64 = 0
 	for i < resp.kvs.Len() {
-		w.WriteMessageField(2 as I32, EncodeKeyValue(resp.kvs[i]))
+		let ksz = KeyValueWireSize(resp.kvs[i])
+		totalSz += 1 + VarintLenU64(ksz as U64) + ksz
 		i += 1
 	}
 	if resp.more {
-		w.WriteBoolField(3 as I32, true)
+		totalSz += 2
 	}
 	if resp.count != 0 {
-		w.WriteInt64Field(4 as I32, resp.count)
+		totalSz += 1 + VarintLenU64(resp.count as U64)
 	}
-	w.Bytes()
+	out.Reserve(totalSz)
+	if hdrSz > 0 {
+		out.Push(0x0Au8)
+		AppendVarintU64(out, hdrSz as U64)
+		AppendResponseHeaderRaw(out, resp.header)
+	}
+	i = 0
+	for i < resp.kvs.Len() {
+		let kv = resp.kvs[i]
+		let ksz = KeyValueWireSize(kv)
+		out.Push(0x12u8)
+		AppendVarintU64(out, ksz as U64)
+		AppendKeyValueRaw(out, kv)
+		i += 1
+	}
+	if resp.more {
+		AppendBoolTrueField(out, 0x18u8)
+	}
+	if resp.count != 0 {
+		AppendVarintField(out, 0x20u8, resp.count as U64)
+	}
+}
+
+/// Encodes an `etcdserverpb.RangeResponse`.
+pub fun EncodeRangeResponse(resp: RangeResponse) -> List[U8] {
+	let out = List[U8].WithCapacity(64 + resp.kvs.Len() * 64)
+	EncodeRangeResponseInto(resp, out)
+	out
+}
+
+/// Decodes an `etcdserverpb.RangeResponse` directly from `data: Slice[U8]`, enforcing `limits.maxMessageBytes`.
+pub fun DecodeRangeResponseSlice(data: Slice[U8], limits: EtcdLimits) -> RangeResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "RangeResponse")
+	let end = data.Len()
+	var header = ResponseHeader.Empty()
+	let kvs: List[KvPair] = List[KvPair].WithCapacity(if end > 64 { 4 } else { 1 })
+	var more = false
+	var count: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		let tr = ReadVarintBounded(data, pos, end)
+		if !tr.ok || tr.val == 0u64 {
+			return .Err(EtcdError.RpcError("protobuf decode error: invalid tag in RangeResponse", 13))
+		}
+		pos = tr.next
+		let fieldNum = tr.val >> 3u64
+		let wireType = tr.val & 7u64
+		if fieldNum == 1u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeResponse.header", 13))
+			}
+			let lr = ReadVarintBounded(data, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeResponse.header", 13))
+			}
+			let subEnd = lr.next + lr.val as I64
+			header = try DecodeResponseHeaderSlice(data, lr.next, subEnd)
+			pos = subEnd
+		} else if fieldNum == 2u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeResponse.kvs", 13))
+			}
+			let lr = ReadVarintBounded(data, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeResponse.kvs", 13))
+			}
+			let subEnd = lr.next + lr.val as I64
+			kvs.Push(try DecodeKeyValueSlice(data, lr.next, subEnd))
+			pos = subEnd
+		} else if fieldNum == 3u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeResponse.more", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeResponse.more", 13))
+			}
+			more = vr.val != 0u64
+			pos = vr.next
+		} else if fieldNum == 4u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for RangeResponse.count", 13))
+			}
+			let vr = ReadVarintBounded(data, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated RangeResponse.count", 13))
+			}
+			count = vr.val as I64
+			pos = vr.next
+		} else {
+			let next = SkipWireField(data, pos, end, wireType)
+			if next < 0 {
+				return .Err(EtcdError.RpcError("protobuf decode error: malformed field in RangeResponse", 13))
+			}
+			pos = next
+		}
+	}
+	.Ok(RangeResponse{
+		header: header
+		kvs: kvs
+		more: more
+		count: count
+	})
 }
 
 /// Decodes an `etcdserverpb.RangeResponse`, enforcing `limits.maxMessageBytes`.
 pub fun DecodeRangeResponse(data: List[U8], limits: EtcdLimits) -> RangeResponse ! EtcdError {
-	try CheckMsgSize(data.Len(), limits, "RangeResponse")
-	var r = protobuf.ProtoReader.New(data)
-	DecodeRangeResponseReader(var r)
+	DecodeRangeResponseSlice(data.AsSlice(), limits)
 }
 
 fun DecodeRangeResponseReader(var r: protobuf.ProtoReader) -> RangeResponse ! EtcdError {
@@ -377,35 +955,136 @@ fun DecodeRangeResponseReader(var r: protobuf.ProtoReader) -> RangeResponse ! Et
 	})
 }
 
-/// Encodes an `etcdserverpb.PutRequest`.
-pub fun EncodePutRequest(key: List[U8], value: List[U8], opts: PutOptions) -> List[U8] {
-	var w = protobuf.ProtoWriter.New()
+/// Encodes an `etcdserverpb.PutRequest` directly into `out` (clearing `out` first).
+pub fun EncodePutRequestInto(key: Slice[U8], value: Slice[U8], opts: PutOptions, out: List[U8]) {
+	out.Clear()
+	let cap = key.Len() + value.Len() + 28
+	out.Reserve(cap)
 	if key.Len() > 0 {
-		w.WriteBytesField(1 as I32, key)
+		AppendBytesField(out, 0x0Au8, key)
 	}
 	if value.Len() > 0 {
-		w.WriteBytesField(2 as I32, value)
+		AppendBytesField(out, 0x12u8, value)
 	}
 	if opts.lease != 0 {
-		w.WriteInt64Field(3 as I32, opts.lease)
+		AppendVarintField(out, 0x18u8, opts.lease as U64)
 	}
 	if opts.prevKv {
-		w.WriteBoolField(4 as I32, true)
+		AppendBoolTrueField(out, 0x20u8)
 	}
 	if opts.ignoreValue {
-		w.WriteBoolField(5 as I32, true)
+		AppendBoolTrueField(out, 0x28u8)
 	}
 	if opts.ignoreLease {
-		w.WriteBoolField(6 as I32, true)
+		AppendBoolTrueField(out, 0x30u8)
 	}
-	w.Bytes()
+}
+
+/// Encodes an `etcdserverpb.PutRequest`.
+pub fun EncodePutRequest(key: List[U8], value: List[U8], opts: PutOptions) -> List[U8] {
+	let out = List[U8].WithCapacity(key.Len() + value.Len() + 28)
+	EncodePutRequestInto(key.AsSlice(), value.AsSlice(), opts, out)
+	out
 }
 
 /// Decodes an `etcdserverpb.PutRequest` into `(key, value, PutOptions)`.
 pub fun DecodePutRequest(data: List[U8], limits: EtcdLimits) -> struct(List[U8], List[U8], PutOptions) ! EtcdError {
 	try CheckMsgSize(data.Len(), limits, "PutRequest")
-	var r = protobuf.ProtoReader.New(data)
-	DecodePutRequestReader(var r)
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var keyStart: I64 = 0
+	var keyEnd: I64 = 0
+	var valStart: I64 = 0
+	var valEnd: I64 = 0
+	var lease: I64 = 0
+	var prevKv = false
+	var ignoreValue = false
+	var ignoreLease = false
+	var pos: I64 = 0
+	for pos < end {
+		let tr = ReadVarintBounded(bs, pos, end)
+		if !tr.ok || tr.val == 0u64 {
+			return .Err(EtcdError.RpcError("protobuf decode error: invalid tag in PutRequest", 13))
+		}
+		pos = tr.next
+		let fieldNum = tr.val >> 3u64
+		let wireType = tr.val & 7u64
+		if fieldNum == 1u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutRequest.key", 13))
+			}
+			let lr = ReadVarintBounded(bs, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutRequest.key", 13))
+			}
+			keyStart = lr.next
+			keyEnd = lr.next + lr.val as I64
+			pos = keyEnd
+		} else if fieldNum == 2u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutRequest.value", 13))
+			}
+			let lr = ReadVarintBounded(bs, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutRequest.value", 13))
+			}
+			valStart = lr.next
+			valEnd = lr.next + lr.val as I64
+			pos = valEnd
+		} else if fieldNum == 3u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutRequest.lease", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutRequest.lease", 13))
+			}
+			lease = vr.val as I64
+			pos = vr.next
+		} else if fieldNum == 4u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutRequest.prev_kv", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutRequest.prev_kv", 13))
+			}
+			prevKv = vr.val != 0u64
+			pos = vr.next
+		} else if fieldNum == 5u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutRequest.ignore_value", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutRequest.ignore_value", 13))
+			}
+			ignoreValue = vr.val != 0u64
+			pos = vr.next
+		} else if fieldNum == 6u64 {
+			if wireType != 0u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutRequest.ignore_lease", 13))
+			}
+			let vr = ReadVarintBounded(bs, pos, end)
+			if !vr.ok {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutRequest.ignore_lease", 13))
+			}
+			ignoreLease = vr.val != 0u64
+			pos = vr.next
+		} else {
+			let next = SkipWireField(bs, pos, end, wireType)
+			if next < 0 {
+				return .Err(EtcdError.RpcError("protobuf decode error: malformed field in PutRequest", 13))
+			}
+			pos = next
+		}
+	}
+	.Ok(.(CopySliceToList(bs, keyStart, keyEnd), CopySliceToList(bs, valStart, valEnd), PutOptions{
+		lease: lease
+		prevKv: prevKv
+		ignoreValue: ignoreValue
+		ignoreLease: ignoreLease
+	}))
 }
 
 fun DecodePutRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], List[U8], PutOptions) ! EtcdError {
@@ -466,22 +1145,78 @@ fun DecodePutRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], List
 
 /// Encodes an `etcdserverpb.PutResponse`.
 pub fun EncodePutResponse(resp: PutResponse) -> List[U8] {
-	var w = protobuf.ProtoWriter.New()
-	let hdr = EncodeResponseHeader(resp.header)
-	if hdr.Len() > 0 {
-		w.WriteMessageField(1 as I32, hdr)
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	var totalSz: I64 = if hdrSz > 0 {
+		1 + VarintLenU64(hdrSz as U64) + hdrSz
+	} else {
+		0
+	}
+	var prevSz: I64 = 0
+	if let .Some(prev) = resp.prevKv {
+		prevSz = KeyValueWireSize(prev)
+		totalSz += 1 + VarintLenU64(prevSz as U64) + prevSz
+	}
+	let out = List[U8].WithCapacity(totalSz)
+	if hdrSz > 0 {
+		out.Push(0x0Au8)
+		AppendVarintU64(out, hdrSz as U64)
+		AppendResponseHeaderRaw(out, resp.header)
 	}
 	if let .Some(prev) = resp.prevKv {
-		w.WriteMessageField(2 as I32, EncodeKeyValue(prev))
+		out.Push(0x12u8)
+		AppendVarintU64(out, prevSz as U64)
+		AppendKeyValueRaw(out, prev)
 	}
-	w.Bytes()
+	out
 }
 
 /// Decodes an `etcdserverpb.PutResponse`, enforcing `limits.maxMessageBytes`.
 pub fun DecodePutResponse(data: List[U8], limits: EtcdLimits) -> PutResponse ! EtcdError {
 	try CheckMsgSize(data.Len(), limits, "PutResponse")
-	var r = protobuf.ProtoReader.New(data)
-	DecodePutResponseReader(var r)
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var header = ResponseHeader.Empty()
+	var prevKv: ?KvPair = .None
+	var pos: I64 = 0
+	for pos < end {
+		let tr = ReadVarintBounded(bs, pos, end)
+		if !tr.ok || tr.val == 0u64 {
+			return .Err(EtcdError.RpcError("protobuf decode error: invalid tag in PutResponse", 13))
+		}
+		pos = tr.next
+		let fieldNum = tr.val >> 3u64
+		let wireType = tr.val & 7u64
+		if fieldNum == 1u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutResponse.header", 13))
+			}
+			let lr = ReadVarintBounded(bs, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutResponse.header", 13))
+			}
+			let subEnd = lr.next + lr.val as I64
+			header = try DecodeResponseHeaderSlice(bs, lr.next, subEnd)
+			pos = subEnd
+		} else if fieldNum == 2u64 {
+			if wireType != 2u64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: bad wire type for PutResponse.prev_kv", 13))
+			}
+			let lr = ReadVarintBounded(bs, pos, end)
+			if !lr.ok || lr.val > (end - lr.next) as U64 {
+				return .Err(EtcdError.RpcError("protobuf decode error: truncated PutResponse.prev_kv", 13))
+			}
+			let subEnd = lr.next + lr.val as I64
+			prevKv = .Some(try DecodeKeyValueSlice(bs, lr.next, subEnd))
+			pos = subEnd
+		} else {
+			let next = SkipWireField(bs, pos, end, wireType)
+			if next < 0 {
+				return .Err(EtcdError.RpcError("protobuf decode error: malformed field in PutResponse", 13))
+			}
+			pos = next
+		}
+	}
+	.Ok(PutResponse{ header: header; prevKv: prevKv })
 }
 
 fun DecodePutResponseReader(var r: protobuf.ProtoReader) -> PutResponse ! EtcdError {

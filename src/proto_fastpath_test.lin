@@ -1,0 +1,130 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestEtcdFastPathParityAndMalformedWire(t: ^testing.Test) {
+	let limits = EtcdLimits.Default()
+
+	// 1. PrefixRangeEndInto reuse & parity
+	let out = List[U8].WithCapacity(32)
+	let prefixes: List[List[U8]] = [
+		[], [0x00u8], [0xFFu8], [0xFFu8, 0xFFu8], [0x61u8, 0xFFu8], StrToBytes("/services/api/"),
+	]
+	for p in prefixes {
+		PrefixRangeEndInto(p.AsSlice(), out)
+		let expected = PrefixRangeEnd(p)
+		t.Assert(out.AsSlice() == expected.AsSlice(), "PrefixRangeEndInto parity")
+	}
+
+	// 2. EncodePutRequestInto / EncodeRangeRequestInto / EncodeRangeResponseInto / DecodeRangeResponseSlice parity
+	var putOpts = PutOptions.Default()
+	putOpts.lease = 7587860224950504451
+	putOpts.prevKv = true
+	putOpts.ignoreValue = true
+	putOpts.ignoreLease = true
+	let putBuf = List[U8].WithCapacity(128)
+	EncodePutRequestInto(StrToBytes("k1").AsSlice(), StrToBytes("v1").AsSlice(), putOpts, putBuf)
+	t.Assert(
+		putBuf.AsSlice() == EncodePutRequest(StrToBytes("k1"), StrToBytes("v1"), putOpts).AsSlice(),
+		"EncodePutRequestInto parity",
+	)
+	match DecodePutRequest(putBuf, limits) {
+		.Ok(dec) => {
+			t.Equal(BytesToStr(dec.0), "k1")
+			t.Equal(BytesToStr(dec.1), "v1")
+			t.Equal(dec.2.lease, 7587860224950504451)
+			t.Assert(dec.2.prevKv && dec.2.ignoreValue && dec.2.ignoreLease)
+		}
+		.Err(e) => t.Fail("DecodePutRequest failed: " + e.Format())
+	}
+
+	var rOpts = RangeOptions.Default()
+	rOpts.rangeEnd = StrToBytes("z")
+	rOpts.limit = 100
+	rOpts.revision = 42
+	rOpts.keysOnly = true
+	rOpts.countOnly = true
+	let rngBuf = List[U8].WithCapacity(128)
+	EncodeRangeRequestInto(StrToBytes("a").AsSlice(), rOpts, rngBuf)
+	t.Assert(rngBuf.AsSlice() == EncodeRangeRequest(StrToBytes("a"), rOpts).AsSlice(), "EncodeRangeRequestInto parity")
+	match DecodeRangeRequest(rngBuf, limits) {
+		.Ok(dec) => {
+			t.Equal(BytesToStr(dec.0), "a")
+			t.Equal(BytesToStr(dec.1.rangeEnd), "z")
+			t.Equal(dec.1.limit, 100)
+			t.Equal(dec.1.revision, 42)
+			t.Assert(dec.1.keysOnly && dec.1.countOnly)
+		}
+		.Err(e) => t.Fail("DecodeRangeRequest failed: " + e.Format())
+	}
+
+	// RangeResponse round-trip including empty value, 64-bit max U64 clusterId, and unknown fields skipped.
+	let resp = RangeResponse{
+		header: ResponseHeader{
+			clusterId: 0xFFFFFFFFFFFFFFFFu64
+			memberId: 12345u64
+			revision: 999
+			raftTerm: 7u64
+		}
+		kvs: [
+			KvPair{
+				key: StrToBytes("alpha")
+				value: []
+				createRevision: 10
+				modRevision: 20
+				version: 2
+				lease: 0
+			},
+		]
+		more: true
+		count: 1
+	}
+	let rrBuf = List[U8].WithCapacity(128)
+	EncodeRangeResponseInto(resp, rrBuf)
+	t.Assert(rrBuf.AsSlice() == EncodeRangeResponse(resp).AsSlice(), "EncodeRangeResponseInto parity")
+	match DecodeRangeResponseSlice(rrBuf.AsSlice(), limits) {
+		.Ok(dec) => {
+			t.Equal(dec.header.clusterId, 0xFFFFFFFFFFFFFFFFu64)
+			t.Equal(dec.header.revision, 999)
+			t.Equal(dec.kvs.Len(), 1)
+			t.Equal(BytesToStr(dec.kvs[0].key), "alpha")
+			t.Equal(dec.kvs[0].value.Len(), 0)
+			t.Assert(dec.more)
+			t.Equal(dec.count, 1)
+		}
+		.Err(e) => t.Fail("DecodeRangeResponseSlice failed: " + e.Format())
+	}
+
+	// Append unknown fields (wire types 0=varint, 1=64-bit, 2=bytes, 5=32-bit) -> must skip cleanly.
+	let withUnknown = List[U8].WithCapacity(rrBuf.Len() + 24)
+	withUnknown.AppendSlice(rrBuf.AsSlice())
+	// field 15 wire 0: (15 << 3) | 0 = 0x78, val 0x05
+	withUnknown.AppendSlice([0x78u8, 0x05u8])
+	// field 14 wire 1: (14 << 3) | 1 = 0x71 + 8 bytes
+	withUnknown.AppendSlice([0x71u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+	// field 13 wire 2: (13 << 3) | 2 = 0x6A, len 2, "hi"
+	withUnknown.AppendSlice([0x6Au8, 0x02u8, b'h', b'i'])
+	// field 12 wire 5: (12 << 3) | 5 = 0x65 + 4 bytes
+	withUnknown.AppendSlice([0x65u8, 9u8, 8u8, 7u8, 6u8])
+	match DecodeRangeResponseSlice(withUnknown.AsSlice(), limits) {
+		.Ok(dec) => t.Equal(dec.header.revision, 999)
+		.Err(e) => t.Fail("unknown wire fields must skip cleanly: " + e.Format())
+	}
+
+	// Malformed wire payloads: invalid wire type 3, oversized 11-byte varint, bad wire type for field 1.
+	let badCases: List[List[U8]] = [
+		[0x7Bu8],
+		[
+			0x08u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8,
+		],
+		[0x08u8, 0x01u8],
+		[0x00u8],
+	]
+	for bad in badCases {
+		match DecodeRangeResponseSlice(bad.AsSlice(), limits) {
+			.Ok(_) => t.Fail("expected RpcError on malformed protobuf wire")
+			.Err(e) => t.Equal(e.kind, EtcdErrorKind.RpcError)
+		}
+	}
+}

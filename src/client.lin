@@ -60,6 +60,7 @@ struct EtcdClientState {
 	cfg: EtcdConfig
 	parsed: ParsedEndpoint
 	grpcClient: grpc.GrpcClient
+	authMd: grpc.Metadata
 	closed: Bool
 	mu: Channel[Bool]
 }
@@ -101,6 +102,7 @@ def EtcdClient {
 			cfg: cfg
 			parsed: parsed
 			grpcClient: client
+			authMd: BuildAuthMetadata(cfg.authToken)
 			closed: false
 			mu: mu
 		}
@@ -118,7 +120,7 @@ def EtcdClient {
 
 	fun CallUnary(self, method: String, reqBytes: List[U8]) -> List[U8] ! EtcdError {
 		let limits = self.state.cfg.limits
-		try CheckMsgSize(reqBytes.Len(), limits, method + " request")
+		try CheckMsgSizeSuffix(reqBytes.Len(), limits, method, " request")
 
 		let mu = self.state.mu
 		AcquireLock(mu)
@@ -126,13 +128,12 @@ def EtcdClient {
 			ReleaseLock(mu)
 			return .Err(EtcdError.Network("etcd client is closed"))
 		}
-		let md = BuildAuthMetadata(self.state.cfg.authToken)
-		let res = self.state.grpcClient.Unary(method, reqBytes, md)
+		let res = self.state.grpcClient.Unary(method, reqBytes, self.state.authMd)
 		ReleaseLock(mu)
 
 		match res {
 			.Ok(resp) => {
-				try CheckMsgSize(resp.payload.Len(), limits, method + " response")
+				try CheckMsgSizeSuffix(resp.payload.Len(), limits, method, " response")
 				.Ok(resp.payload)
 			}
 			.Err(ge) => .Err(MapGrpcError(ge, false))
@@ -141,7 +142,7 @@ def EtcdClient {
 
 	fun CallClientStreamSingle(self, method: String, reqBytes: List[U8]) -> List[U8] ! EtcdError {
 		let limits = self.state.cfg.limits
-		try CheckMsgSize(reqBytes.Len(), limits, method + " request")
+		try CheckMsgSizeSuffix(reqBytes.Len(), limits, method, " request")
 
 		let mu = self.state.mu
 		AcquireLock(mu)
@@ -149,13 +150,12 @@ def EtcdClient {
 			ReleaseLock(mu)
 			return .Err(EtcdError.Network("etcd client is closed"))
 		}
-		let md = BuildAuthMetadata(self.state.cfg.authToken)
-		let res = self.state.grpcClient.ClientStream(method, [reqBytes], md)
+		let res = self.state.grpcClient.ClientStream(method, [reqBytes], self.state.authMd)
 		ReleaseLock(mu)
 
 		match res {
 			.Ok(resp) => {
-				try CheckMsgSize(resp.payload.Len(), limits, method + " response")
+				try CheckMsgSizeSuffix(resp.payload.Len(), limits, method, " response")
 				.Ok(resp.payload)
 			}
 			.Err(ge) => .Err(MapGrpcError(ge, false))
@@ -168,14 +168,24 @@ def EtcdClient {
 
 	/// Puts a UTF-8 `key` and `value` into etcd.
 	pub fun Put(self, key: String, value: String) -> PutResponse ! EtcdError {
-		self.PutBytes(StrToBytes(key), StrToBytes(value), PutOptions.Default())
+		let kb = key.Bytes()
+		let vb = value.Bytes()
+		let reqBytes = List[U8].WithCapacity(kb.Len() + vb.Len() + 16)
+		EncodePutRequestInto(kb, vb, PutOptions.Default(), reqBytes)
+		let respBytes = try self.CallUnary(METHOD_KV_PUT, reqBytes)
+		DecodePutResponse(respBytes, self.state.cfg.limits)
 	}
 
 	/// Puts a UTF-8 `key` and `value` attached to `leaseId`.
 	pub fun PutWithLease(self, key: String, value: String, leaseId: I64) -> PutResponse ! EtcdError {
 		var opts = PutOptions.Default()
 		opts.lease = leaseId
-		self.PutBytes(StrToBytes(key), StrToBytes(value), opts)
+		let kb = key.Bytes()
+		let vb = value.Bytes()
+		let reqBytes = List[U8].WithCapacity(kb.Len() + vb.Len() + 28)
+		EncodePutRequestInto(kb, vb, opts, reqBytes)
+		let respBytes = try self.CallUnary(METHOD_KV_PUT, reqBytes)
+		DecodePutResponse(respBytes, self.state.cfg.limits)
 	}
 
 	/// Puts raw byte `key` and `value` with full `PutOptions`.
@@ -187,7 +197,11 @@ def EtcdClient {
 
 	/// Fetches a single UTF-8 key, returning `.Some(kv)` if present or `.None` if absent.
 	pub fun Get(self, key: String) -> ?KvPair ! EtcdError {
-		let resp = try self.Range(StrToBytes(key), RangeOptions.Default())
+		let kb = key.Bytes()
+		let reqBytes = List[U8].WithCapacity(kb.Len() + 8)
+		EncodeRangeRequestInto(kb, RangeOptions.Default(), reqBytes)
+		let respBytes = try self.CallUnary(METHOD_KV_RANGE, reqBytes)
+		let resp = try DecodeRangeResponse(respBytes, self.state.cfg.limits)
 		if resp.kvs.Len() == 0 {
 			return .Ok(.None)
 		}

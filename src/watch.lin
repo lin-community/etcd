@@ -207,7 +207,7 @@ pub fun OpenWatchStream(
 	hdrs.Push(grpc.HpackHeader.New(":authority", authority))
 	hdrs.Push(grpc.HpackHeader.New("content-type", grpc.GRPC_CONTENT_TYPE))
 	hdrs.Push(grpc.HpackHeader.New("te", "trailers"))
-	hdrs.Push(grpc.HpackHeader.New("user-agent", "etcd-lin/0.1.3"))
+	hdrs.Push(grpc.HpackHeader.New("user-agent", "etcd-lin/0.1.4"))
 	if cfg.authToken.Len() > 0 {
 		hdrs.Push(grpc.HpackHeader.New("authorization", cfg.authToken))
 	}

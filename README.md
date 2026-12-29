@@ -20,7 +20,7 @@ Built on `lin-community/grpc`, `lin-community/protobuf`, and `lin-community/tls`
 
 ```toml
 [dependencies]
-"lin-community/etcd" = ">=0.1.2"
+"lin-community/etcd" = ">=0.1.4"
 ```
 
 ```bash
@@ -93,18 +93,21 @@ pub fun Main() -> I64 {
 | `WatchStream` | `NextEvent(timeoutMs: I64) -> ?WatchEvent ! EtcdError`, `Cancel()`, `Close()`, `WatchId()`, `IsClosed()` |
 | `EtcdClient` | `Connect`, `Put`, `PutWithLease`, `PutBytes`, `Get`, `Range`, `Delete`, `DeleteBytes`, `PrefixRange`, `PrefixRangeBytes`, `Txn`, `GrantLease`, `KeepAliveOnce`, `RevokeLease`, `Watch`, `WatchBytes`, `WatchPrefix`, `Close`, `IsClosed` |
 | `EtcdMutex` | `New`, `NewWithOwner`, `TryLock`, `Lock(timeoutMs)`, `Unlock`, `LeaseId`, `IsHeld`, `Key` |
-| `PrefixRangeEnd` | Computes etcd v3 exclusive range end for binary/UTF-8 prefixes (handles all-`0xFF` & empty) |
+| `PrefixRangeEnd` / `PrefixRangeEndInto` | Computes etcd v3 exclusive range end for binary/UTF-8 prefixes (handles all-`0xFF` & empty; `*Into` is zero-alloc) |
+| `*Into` / `DecodeRangeResponseSlice` | Zero-alloc reusable protobuf encoders (`EncodePutRequestInto`, `EncodeRangeRequestInto`, `EncodeRangeResponseInto`) and direct slice decoder (`DecodeRangeResponseSlice`) |
 
-## Performance Baselines
+## Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`, `samples=5, time=200ms`)
 
-Measured with `lin bench . --samples 5 --time 200ms` on `Lin 0.20.2` (`aarch64-macos`):
+Measured with `lin bench . --samples 5 --time 200ms`:
 
-| Benchmark | Median | Mean | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: |
-| `BenchEncodePutReq` | 5.6 us | 6.9 us | 345 B | 7 |
-| `BenchDecodeRangeResp` | 28.6 us | 29.8 us | 1.2 KB | 26 |
-| `BenchPrefixRangeEnd` | 1.5 us | 1.5 us | 64 B | 2 |
-| `BenchLoopbackPutGet` | 750.4 us | 830.3 us | 50.2 KB | 381 |
+| Benchmark | `0.1.3` Baseline | `0.1.4` | Speedup | Alloc / Op (`0.1.3` → `0.1.4`) |
+| :--- | ---: | ---: | ---: | :--- |
+| `BenchEncodePutReqInto` (reusable `List[U8]`) | `1.2 us` | **`178.4 ns`** | **6.73x** | `344 B / 6` → **`0 B / 0`** |
+| `BenchPrefixRangeEndInto` (reusable `List[U8]`) | `204.4 ns` | **`42.6 ns`** | **4.80x** | `64 B / 2` → **`0 B / 0`** |
+| `BenchEncodePutReq` | `1.2 us` | **`419.3 ns`** | **2.86x** | `344 B / 6` → **`125 B / 2`** |
+| `BenchDecodeRangeResp` (`4` KVs) | `5.8 us` | **`3.0 us`** | **1.93x** | `1.2 KB / 26` → **`879 B / 18`** |
+| `BenchLoopbackPutGet` (HTTP/2 + gRPC loopback) | `175.7 us` | **`164.7 us`** | **1.07x** | `60.3 KB / 352` → **`58.2 KB / 311`** |
+| `BenchPrefixRangeEnd` | `204.4 ns` | `219.5 ns` | `0.93x` | `64 B / 2` |
 
 ## Known Limitations
 

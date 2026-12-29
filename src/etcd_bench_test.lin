@@ -33,6 +33,35 @@ fun BenchEncodePutReq(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchEncodePutReqInto(b: ^testing.Bench) {
+	let keys: List[List[U8]] = [
+		StrToBytes("/services/api/node-01"),
+		StrToBytes("/services/db/primary"),
+		StrToBytes("/config/feature/dark-mode"),
+		StrToBytes("/locks/scheduler/tick-99"),
+	]
+	let vals: List[List[U8]] = [
+		StrToBytes("10.0.0.11:8080"),
+		StrToBytes("postgres://10.0.0.20:5432/prod"),
+		StrToBytes(#"{"enabled":true,"rollout":50}"#),
+		StrToBytes("worker-42"),
+	]
+	var opts = PutOptions.Default()
+	opts.lease = 7587860224950504451
+	opts.prevKv = true
+	let out = List[U8].WithCapacity(128)
+	let idx = box 0
+	b.Iter { =>
+		let cur = *idx
+		*idx = cur + 1
+		let k = keys[cur & 3]
+		let v = vals[cur & 3]
+		EncodePutRequestInto(k.AsSlice(), v.AsSlice(), opts, out)
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
 fun BenchDecodeRangeResp(b: ^testing.Bench) {
 	let limits = EtcdLimits.Default()
 	let samples: List[List[U8]] = []
@@ -90,6 +119,23 @@ fun BenchPrefixRangeEnd(b: ^testing.Bench) {
 		let p = prefixes[cur & 3]
 		let end = PrefixRangeEnd(p)
 		b.Keep(end.Len())
+	}
+}
+
+@Bench
+fun BenchPrefixRangeEndInto(b: ^testing.Bench) {
+	let prefixes: List[List[U8]] = [
+		StrToBytes("/services/api/"), StrToBytes("/config/prod/v1/"), [0x61u8, 0xFFu8, 0xFFu8],
+		[0xFFu8, 0xFFu8, 0xFFu8],
+	]
+	let out = List[U8].WithCapacity(32)
+	let idx = box 0
+	b.Iter { =>
+		let cur = *idx
+		*idx = cur + 1
+		let p = prefixes[cur & 3]
+		PrefixRangeEndInto(p.AsSlice(), out)
+		b.Keep(out.Len())
 	}
 }
 

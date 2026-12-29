@@ -1,6 +1,6 @@
 [package]
 name = "etcd"
-version = "0.1.3"
+version = "0.1.4"
 entry = "src"
 lin = ">=0.22.0-rc.1"
 description = "Pure-Lin etcd v3 client over gRPC/HTTP2: KV (Range/Put/Delete/Txn), Lease (Grant/KeepAliveOnce/Revoke), incremental WatchStream, and atomic Lease+Txn CAS distributed Mutex."
