@@ -4,66 +4,56 @@ version = 1
 [[package]]
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
-requested = "version:^0.3.1"
-rev = "3363d3bf695433a7012b65a64b62cd4d7b365d46"
+requested = "version:>=0.3.1"
+rev = "d896b42a9a32ba5d89d87c6d13332b731f5aa4ea"
 pkg = "lin-community/bytes"
-version = "0.3.2"
+version = "0.3.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
-name = "crypto"
-git = "https://github.com/lin-community/crypto.git"
-requested = "version:^0.1.7"
-rev = "5f1a6a02b6092bf16b6902f4acfa83a2fd2bad81"
-pkg = "lin-community/crypto"
-version = "0.1.8"
+name = "gen_kit"
+git = "https://github.com/lin-community/gen-kit.git"
+requested = "version:>=0.1.0"
+rev = "7cb024ae4d1350b6291cf403a612c3bad4f1bce2"
+pkg = "lin-community/gen-kit"
+version = "0.1.2"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["hmac"]
 
 [[package]]
 name = "grpc"
 git = "https://github.com/lin-community/grpc.git"
-requested = "version:>=0.1.5"
-rev = "72c9d3942b0aabd5070a2d2c6c1ecb3b9c28cab9"
+requested = "version:>=0.2.3"
+rev = "fe76b1c0c800f0745af86c198bcb9545a3b7d28a"
 pkg = "lin-community/grpc"
-version = "0.1.5"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
 [[package]]
-name = "hmac"
-git = "https://github.com/lin-community/hmac.git"
-requested = "version:^0.1.4"
-rev = "cfeeb47dd500e1c1915c25a9e3cb5f30d166cca5"
-pkg = "lin-community/hmac"
-version = "0.1.5"
-registry = "https://linlang-dev.github.io/packages"
-
-[[package]]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
-requested = "version:^0.1.1"
-rev = "8440f6ce2d775d2725aae8590311d59e6c9c1f35"
+requested = "version:>=0.2.0"
+rev = "c2375bbe78f07256b14ae06ea665cfae200bdb32"
 pkg = "lin-community/pqc"
-version = "0.1.1"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "protobuf"
 git = "https://github.com/lin-community/protobuf.git"
 requested = "version:>=0.1.5"
-rev = "ac7899e8ed084239dd647ba970d447524a098647"
+rev = "aaa419e7687808e495a0b314717a34e7f29e3c09"
 pkg = "lin-community/protobuf"
-version = "0.1.5"
+version = "0.1.10"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["bytes"]
+deps = ["bytes", "gen_kit"]
 
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
-requested = "version:>=0.2.1"
-rev = "b99d06140bb0c7c33221fdb80a41b2a2c96f2e6f"
+requested = "version:>=0.5.0"
+rev = "2375ad01540ec5475fd70d2888d2cf770a17103e"
 pkg = "lin-community/tls"
-version = "0.2.1"
+version = "0.5.1"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["crypto", "pqc"]
+deps = ["pqc"]

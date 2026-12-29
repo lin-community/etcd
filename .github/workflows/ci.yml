@@ -21,6 +21,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
+      - name: Disable git autocrlf (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
@@ -36,6 +41,7 @@ jobs:
         shell: pwsh
         run: |
           $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           Add-Content -Path $env:GITHUB_ENV -Value "LIN_HOME=$HOME\.lin"

@@ -637,3 +637,61 @@ fun TestLoopbackTlsStrictVerificationAndE2e(t: ^testing.Test) {
 	}
 	t.Assert(watchTask.Join(), "TLS WatchStream must receive encrypted Put event")
 }
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestWatchLocalhostResolveNoFallback(t: ^testing.Test) {
+	var srv = match StartMockEtcdServer(false, "") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("start mock server failed: " + e)
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	var cfg = EtcdConfig.ForEndpoint("http://localhost:" + srv.port.ToString())
+	cfg.timeoutMs = 3000
+	let client = match EtcdClient.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("localhost connect failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	let ws = match client.Watch("localhost/key", WatchOptions.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("localhost Watch failed: " + e.Format())
+			return
+		}
+	}
+	let watchTask = spawn {
+		var ok = false
+		match ws.NextEvent(2000) {
+			.Ok(opt) => {
+				if let .Some(ev) = opt {
+					if ev.kv.ValueString() == "ok" {
+						ok = true
+					}
+				}
+			}
+			.Err(_) => {}
+		}
+		ws.Cancel()
+		ok
+	}
+	time.SleepMillis(50)
+
+	match client.Put("localhost/key", "ok") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("localhost Put failed: " + e.Format())
+	}
+	t.Assert(watchTask.Join(), "WatchStream over resolved localhost must receive Put event")
+}

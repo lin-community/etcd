@@ -89,15 +89,7 @@ fun ParseAsciiI64(s: String) -> ?I64 {
 fun DialWatchTcp(host: String, port: I64, connectTimeoutMs: I64) -> net.TcpStream ! EtcdError {
 	let addrs = match net.Resolve(host) {
 		.Ok(xs) => xs
-		.Err(e) => {
-			// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS localhost resolve fallback)
-			if host.ToAsciiLower() == "localhost" {
-				let lo: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
-				lo
-			} else {
-				return .Err(EtcdError.Network("resolve failed for '" + host + "': " + e.ToString()))
-			}
-		}
+		.Err(e) => return .Err(EtcdError.Network("resolve failed for '" + host + "': " + e.ToString()))
 	}
 	if addrs.Len() == 0 {
 		return .Err(EtcdError.Network("no addresses resolved for '" + host + "'"))
@@ -215,7 +207,7 @@ pub fun OpenWatchStream(
 	hdrs.Push(grpc.HpackHeader.New(":authority", authority))
 	hdrs.Push(grpc.HpackHeader.New("content-type", grpc.GRPC_CONTENT_TYPE))
 	hdrs.Push(grpc.HpackHeader.New("te", "trailers"))
-	hdrs.Push(grpc.HpackHeader.New("user-agent", "etcd-lin/0.1.0"))
+	hdrs.Push(grpc.HpackHeader.New("user-agent", "etcd-lin/0.1.3"))
 	if cfg.authToken.Len() > 0 {
 		hdrs.Push(grpc.HpackHeader.New("authorization", cfg.authToken))
 	}
