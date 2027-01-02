@@ -1,0 +1,153 @@
+//! Transport dial, TLS ALPN `"h2"`, and gRPC/HTTP2 error-mapping helpers for `WatchStream` and `EtcdClient`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import grpc
+import std.net
+import std.strings
+import std.time
+import tls
+
+fun IsTimeoutMessage(msg: String) -> Bool {
+	let lower = msg.ToAsciiLower()
+	lower.Contains("timed out") || lower.Contains("timeout") || lower.Contains("would block") ||
+		lower.Contains("temporarily unavailable") || lower.Contains("eagain") ||
+		lower.Contains("etimedout") || lower.Contains("10060")
+}
+
+fun IsTlsMessage(msg: String) -> Bool {
+	let lower = msg.ToAsciiLower()
+	lower.Contains("tls") || lower.Contains("alpn") || lower.Contains("certificate") ||
+		lower.Contains("handshake") || lower.Contains("root ca")
+}
+
+@Cold
+fun MapH2Err(err: grpc.H2Error, tlsContext: Bool) -> EtcdError {
+	match err {
+		.UnexpectedEof => EtcdError.Network("connection closed unexpectedly")
+		.GoAwayReceived(_, code, dbg) => EtcdError.Network("GOAWAY(" + code.Name() + "): " + dbg)
+		.RstStreamReceived(_, code) => EtcdError.Network("RST_STREAM(" + code.Name() + ")")
+		.IoError(msg) => {
+			if IsTimeoutMessage(msg) {
+				return EtcdError.Timeout(msg)
+			}
+			if tlsContext || IsTlsMessage(msg) {
+				return EtcdError.Tls(msg)
+			}
+			EtcdError.Network(msg)
+		}
+		_ => EtcdError.Network(err.Message())
+	}
+}
+
+@Cold
+fun MapGrpcStatusCode(code: I64, msg: String) -> EtcdError {
+	match code {
+		4 => EtcdError.Timeout(msg)
+		5 => EtcdError.NotFound(msg)
+		8 => EtcdError.LimitExceeded(msg)
+		14 => {
+			if IsTimeoutMessage(msg) {
+				return EtcdError.Timeout(msg)
+			}
+			if IsTlsMessage(msg) {
+				return EtcdError.Tls(msg)
+			}
+			EtcdError.Network(msg)
+		}
+		_ => EtcdError.RpcError(msg, code)
+	}
+}
+
+fun ReadBeU32(data: List[U8], off: I64) -> I64 {
+	let b0 = data[off] as I64
+	let b1 = data[off + 1] as I64
+	let b2 = data[off + 2] as I64
+	let b3 = data[off + 3] as I64
+	(b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fun ParseAsciiI64(s: String) -> ?I64 {
+	if s.Len() == 0 {
+		return .None
+	}
+	var val: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		val = val * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(val)
+}
+
+fun DialWatchTcp(host: String, port: I64, connectTimeoutMs: I64) -> net.TcpStream ! EtcdError {
+	let addrs = match net.Resolve(host) {
+		.Ok(xs) => xs
+		.Err(e) => return .Err(EtcdError.Network("resolve failed for '" + host + "': " + e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(EtcdError.Network("no addresses resolved for '" + host + "'"))
+	}
+	let timeout = if connectTimeoutMs > 0 {
+		connectTimeoutMs
+	} else {
+		5000
+	}
+	let opts = net.ConnectConfig{
+		timeout: time.Duration.FromMillis(timeout)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in addrs {
+		let addr = net.SocketAddr.New(ip, port as U16)
+		match net.TcpStream.ConnectWith(addr, opts) {
+			.Ok(s) => return .Ok(s)
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err(EtcdError.Network("connect failed for " + host + ":" + port.ToString() + ": " + lastErr))
+}
+
+fun WrapWatchTransport(var tcp: net.TcpStream, cfg: EtcdConfig, parsed: ParsedEndpoint) -> grpc.Transport ! EtcdError {
+	if !parsed.tlsEnabled {
+		return .Ok(grpc.Transport.Plain(tcp))
+	}
+	var tlsCfg = tls.TlsClientConfig.Default()
+	let verifyName = if cfg.serverName.Len() > 0 {
+		cfg.serverName
+	} else {
+		parsed.host
+	}
+	tlsCfg.serverName = verifyName
+	tlsCfg.alpnProtocols = ["h2"]
+	if cfg.timeoutMs > 0 {
+		tlsCfg.readTimeoutMs = cfg.timeoutMs
+		tlsCfg.writeTimeoutMs = cfg.timeoutMs
+	}
+	if cfg.rootCaPem.Len() > 0 {
+		if let .Err(e) = tlsCfg.AddRootCaPem(cfg.rootCaPem) {
+			tcp.Close()
+			return .Err(EtcdError.Tls("invalid root CA PEM: " + e))
+		}
+	}
+	let tlsStream = match tls.TlsClient.Handshake(tcp, verifyName, tlsCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			tcp.Close()
+			return .Err(EtcdError.Tls("watch TLS handshake failed: " + e))
+		}
+	}
+	if tlsStream.NegotiatedAlpn() != "h2" {
+		var ts = tlsStream
+		ts.Close()
+		return .Err(EtcdError.Tls("watch TLS ALPN mismatch: expected 'h2', got '" + tlsStream.NegotiatedAlpn() + "'"))
+	}
+	.Ok(grpc.Transport.Tls(tlsStream))
+}

@@ -20,7 +20,7 @@
 
 ```toml
 [dependencies]
-"lin-community/etcd" = ">=0.1.4"
+"lin-community/etcd" = ">=0.1.6"
 ```
 
 ```bash
@@ -96,24 +96,24 @@ pub fun Main() -> I64 {
 | `PrefixRangeEnd` / `PrefixRangeEndInto` | 计算 etcd v3 前缀查询排他上界 `range_end`（正确处理空前缀与全 `0xFF` 边界；`*Into` 零分配） |
 | `*Into` / `DecodeRangeResponseSlice` | 零分配可复用 Protobuf 编码器（`EncodePutRequestInto`、`EncodeRangeRequestInto`、`EncodeRangeResponseInto`）与直接切片解码器（`DecodeRangeResponseSlice`） |
 
-## 性能基准（`Lin 0.22.0-rc.1`，Apple M6 `aarch64-macos`，`samples=5, time=200ms`）
+## 性能基准（`Lin 0.22.0`，Apple Silicon `aarch64-macos`，`--opt speed --samples 3 --time 100ms`）
 
-实跑 `lin bench . --samples 5 --time 200ms`：
+实跑 `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`（`0.1.5` 基线 vs `0.1.6`）：
 
-| 基准用例 | `0.1.3` 基线 | `0.1.4` | 加速比 | 每次分配（`0.1.3` → `0.1.4`） |
+| 基准用例 | `0.1.5` 基线 | `0.1.6` | 变化 | 每次分配（`0.1.5` → `0.1.6`） |
 | :--- | ---: | ---: | ---: | :--- |
-| `BenchEncodePutReqInto`（复用 `List[U8]`） | `1.2 us` | **`178.4 ns`** | **6.73x** | `344 B / 6` → **`0 B / 0`** |
-| `BenchPrefixRangeEndInto`（复用 `List[U8]`） | `204.4 ns` | **`42.6 ns`** | **4.80x** | `64 B / 2` → **`0 B / 0`** |
-| `BenchEncodePutReq` | `1.2 us` | **`419.3 ns`** | **2.86x** | `344 B / 6` → **`125 B / 2`** |
-| `BenchDecodeRangeResp`（4 条 KV） | `5.8 us` | **`3.0 us`** | **1.93x** | `1.2 KB / 26` → **`879 B / 18`** |
-| `BenchLoopbackPutGet`（HTTP/2 + gRPC 回环） | `175.7 us` | **`164.7 us`** | **1.07x** | `60.3 KB / 352` → **`58.2 KB / 311`** |
-| `BenchPrefixRangeEnd` | `204.4 ns` | `219.5 ns` | `0.93x` | `64 B / 2` |
+| `BenchEncodePutReqInto`（复用 `List[U8]`） | `192.9 ns` | **`165.8 ns`** | **`-14.0%`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchDecodeRangeResp`（4 条 KV） | `3.2 us` | **`2.9 us`** | **`-9.0%`** | `878 B / 18` → **`882 B / 18`** |
+| `BenchEncodePutReq` | `444.8 ns` | **`419.3 ns`** | **`-5.7%`** | `126 B / 2` → **`125 B / 2`** |
+| `BenchPrefixRangeEndInto`（复用 `List[U8]`） | `46.6 ns` | **`44.9 ns`** | **`-3.7%`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchPrefixRangeEnd` | `234.9 ns` | `237.8 ns` | `+1.2%` | `64 B / 2` → `64 B / 2` |
+| `BenchLoopbackPutGet`（HTTP/2 + gRPC 回环） | `115.0 us` | `116.5 us` | `+1.3%` | `11.2 KB / 208` → **`10.4 KB / 193`** |
 
 ## 已知限制（Known Limitations）
 
-- `0.1.0` 首版仅支持单 endpoint 直连，不含多节点自动故障转移与客户端负载均衡。
+- 当前仅支持单 endpoint 直连，不含多节点自动故障转移与客户端负载均衡。
 - 不含后台 Auth JWT 令牌自动续期以及 Cluster/Maintenance 管理类 RPC 全集。
-- 底层 `lin-community/tls 0.2.1` 客户端暂未暴露双向 mTLS 客户端证书配置。
+- `EtcdConfig` 暂未暴露双向 mTLS 客户端证书配置。
 
 ## 许可证
 

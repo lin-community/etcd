@@ -1,0 +1,333 @@
+//! Sans-IO etcd v3 protobuf codecs for `KV.Range` (`RangeRequest` / `RangeResponse`).
+
+import protobuf
+
+/// Encodes an `etcdserverpb.RangeRequest` into `out` (clearing `out` first).
+pub fun EncodeRangeRequestInto(key: Slice[U8], opts: RangeOptions, out: List[U8]) {
+	out.Clear()
+	out.Reserve(key.Len() + opts.rangeEnd.Len() + 32)
+	if key.Len() > 0 {
+		AppendBytesField(out, 0x0Au8, key)
+	}
+	if opts.rangeEnd.Len() > 0 {
+		AppendBytesField(out, 0x12u8, opts.rangeEnd.AsSlice())
+	}
+	if opts.limit != 0 {
+		AppendVarintField(out, 0x18u8, opts.limit as U64)
+	}
+	if opts.revision != 0 {
+		AppendVarintField(out, 0x20u8, opts.revision as U64)
+	}
+	if opts.keysOnly {
+		AppendBoolTrueField(out, 0x40u8)
+	}
+	if opts.countOnly {
+		AppendBoolTrueField(out, 0x48u8)
+	}
+}
+
+/// Encodes an `etcdserverpb.RangeRequest`.
+pub fun EncodeRangeRequest(key: List[U8], opts: RangeOptions) -> List[U8] {
+	let out = List[U8].WithCapacity(key.Len() + opts.rangeEnd.Len() + 32)
+	EncodeRangeRequestInto(key.AsSlice(), opts, out)
+	out
+}
+
+/// Decodes an `etcdserverpb.RangeRequest` into `(key, RangeOptions)`.
+pub fun DecodeRangeRequest(data: List[U8], limits: EtcdLimits) -> struct(List[U8], RangeOptions) ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "RangeRequest")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var keyStart: I64 = 0
+	var keyEnd: I64 = 0
+	var rangeStart: I64 = 0
+	var rangeEnd: I64 = 0
+	var limit: I64 = 0
+	var revision: I64 = 0
+	var keysOnly = false
+	var countOnly = false
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated RangeRequest.key"))
+				}
+				keyStart = sp.start
+				keyEnd = sp.end
+				pos = sp.end
+			}
+			0x12u8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated RangeRequest.range_end"))
+				}
+				rangeStart = sp.start
+				rangeEnd = sp.end
+				pos = sp.end
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated RangeRequest.limit"))
+				}
+				limit = vr.val as I64
+				pos = vr.next
+			}
+			0x20u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated RangeRequest.revision"))
+				}
+				revision = vr.val as I64
+				pos = vr.next
+			}
+			0x40u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated RangeRequest.keys_only"))
+				}
+				keysOnly = vr.val != 0u64
+				pos = vr.next
+			}
+			0x48u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated RangeRequest.count_only"))
+				}
+				countOnly = vr.val != 0u64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x31Eu64, "RangeRequest")
+			}
+		}
+	}
+	.Ok(.(CopySliceToList(bs, keyStart, keyEnd), RangeOptions{
+		rangeEnd: CopySliceToList(bs, rangeStart, rangeEnd)
+		limit: limit
+		revision: revision
+		keysOnly: keysOnly
+		countOnly: countOnly
+	}))
+}
+
+fun DecodeRangeRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], RangeOptions) ! EtcdError {
+	var key: List[U8] = []
+	var opts = RangeOptions.Default()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				key = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				opts.rangeEnd = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				opts.limit = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				opts.revision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			8 => {
+				opts.keysOnly = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			9 => {
+				opts.countOnly = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(.(key, opts))
+}
+
+/// Encodes an `etcdserverpb.RangeResponse` into `out` (clearing `out` first) with zero sub-message allocations.
+pub fun EncodeRangeResponseInto(resp: RangeResponse, out: List[U8]) {
+	out.Clear()
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	var totalSz: I64 = if hdrSz > 0 {
+		1 + VarintLenU64(hdrSz as U64) + hdrSz
+	} else {
+		0
+	}
+	var i: I64 = 0
+	for i < resp.kvs.Len() {
+		let ksz = KeyValueWireSize(resp.kvs[i])
+		totalSz += 1 + VarintLenU64(ksz as U64) + ksz
+		i += 1
+	}
+	if resp.more {
+		totalSz += 2
+	}
+	if resp.count != 0 {
+		totalSz += 1 + VarintLenU64(resp.count as U64)
+	}
+	out.Reserve(totalSz)
+	if hdrSz > 0 {
+		out.Push(0x0Au8)
+		AppendVarintU64(out, hdrSz as U64)
+		AppendResponseHeaderRaw(out, resp.header)
+	}
+	i = 0
+	for i < resp.kvs.Len() {
+		let kv = resp.kvs[i]
+		let ksz = KeyValueWireSize(kv)
+		out.Push(0x12u8)
+		AppendVarintU64(out, ksz as U64)
+		AppendKeyValueRaw(out, kv)
+		i += 1
+	}
+	if resp.more {
+		AppendBoolTrueField(out, 0x18u8)
+	}
+	if resp.count != 0 {
+		AppendVarintField(out, 0x20u8, resp.count as U64)
+	}
+}
+
+/// Encodes an `etcdserverpb.RangeResponse`.
+pub fun EncodeRangeResponse(resp: RangeResponse) -> List[U8] {
+	let out = List[U8].WithCapacity(64 + resp.kvs.Len() * 64)
+	EncodeRangeResponseInto(resp, out)
+	out
+}
+
+/// Decodes an `etcdserverpb.RangeResponse` directly from `data: Slice[U8]`, enforcing `limits.maxMessageBytes`.
+pub fun DecodeRangeResponseSlice(data: Slice[U8], limits: EtcdLimits) -> RangeResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "RangeResponse")
+	let end = data.Len()
+	var header = ResponseHeader.Empty()
+	let kvs: List[KvPair] = List[KvPair].WithCapacity(if end > 64 { 4 } else { 1 })
+	var more = false
+	var count: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		match data[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(data, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated RangeResponse.header"))
+				}
+				header = try DecodeResponseHeaderSlice(data, sp.start, sp.end)
+				pos = sp.end
+			}
+			0x12u8 => {
+				let sp = ReadLenDelimited(data, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated RangeResponse.kvs"))
+				}
+				kvs.Push(try DecodeKeyValueSlice(data, sp.start, sp.end))
+				pos = sp.end
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated RangeResponse.more"))
+				}
+				more = vr.val != 0u64
+				pos = vr.next
+			}
+			0x20u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated RangeResponse.count"))
+				}
+				count = vr.val as I64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(data, pos, end, 0x1Eu64, "RangeResponse")
+			}
+		}
+	}
+	.Ok(RangeResponse{
+		header: header
+		kvs: kvs
+		more: more
+		count: count
+	})
+}
+
+/// Decodes an `etcdserverpb.RangeResponse`, enforcing `limits.maxMessageBytes`.
+pub fun DecodeRangeResponse(data: List[U8], limits: EtcdLimits) -> RangeResponse ! EtcdError {
+	DecodeRangeResponseSlice(data.AsSlice(), limits)
+}
+
+fun DecodeRangeResponseReader(var r: protobuf.ProtoReader) -> RangeResponse ! EtcdError {
+	var header = ResponseHeader.Empty()
+	let kvs: List[KvPair] = []
+	var more = false
+	var count: I64 = 0
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			2 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				kvs.Push(try DecodeKeyValueReader(var sub))
+			}
+			3 => {
+				more = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				count = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(RangeResponse{
+		header: header
+		kvs: kvs
+		more: more
+		count: count
+	})
+}

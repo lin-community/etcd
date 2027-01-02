@@ -1,0 +1,415 @@
+//! Sans-IO etcd v3 protobuf binary wire codec for Watch messages.
+
+/// Wire-level decoded `WatchCreateRequest` fields.
+pub struct DecodedWatchCreate {
+	pub key: List[U8]
+	pub rangeEnd: List[U8]
+	pub startRevision: I64
+	pub prevKv: Bool
+	pub watchId: I64
+}
+
+/// Wire-level decoded `WatchResponse` frame.
+pub struct DecodedWatchResponse {
+	pub header: ResponseHeader
+	pub watchId: I64
+	pub created: Bool
+	pub canceled: Bool
+	pub compactRevision: I64
+	pub cancelReason: String
+	pub events: List[WatchEvent]
+}
+
+/// Encodes an `etcdserverpb.WatchRequest` containing a `WatchCreateRequest`.
+pub fun EncodeWatchCreateRequest(key: List[U8], opts: WatchOptions) -> List[U8] {
+	let rangeEnd = if opts.prefix {
+		PrefixRangeEnd(key)
+	} else {
+		opts.rangeEnd
+	}
+	var innerSz: I64 = 0
+	if key.Len() > 0 {
+		innerSz += 1 + VarintLenU64(key.Len() as U64) + key.Len()
+	}
+	if rangeEnd.Len() > 0 {
+		innerSz += 1 + VarintLenU64(rangeEnd.Len() as U64) + rangeEnd.Len()
+	}
+	if opts.startRevision != 0 {
+		innerSz += 1 + VarintLenU64(opts.startRevision as U64)
+	}
+	if opts.prevKv {
+		innerSz += 2
+	}
+	let totalSz = 1 + VarintLenU64(innerSz as U64) + innerSz
+	let out = List[U8].WithCapacity(totalSz)
+	out.Push(0x0Au8)
+	AppendVarintU64(out, innerSz as U64)
+	if key.Len() > 0 {
+		AppendBytesField(out, 0x0Au8, key.AsSlice())
+	}
+	if rangeEnd.Len() > 0 {
+		AppendBytesField(out, 0x12u8, rangeEnd.AsSlice())
+	}
+	if opts.startRevision != 0 {
+		AppendVarintField(out, 0x18u8, opts.startRevision as U64)
+	}
+	if opts.prevKv {
+		AppendBoolTrueField(out, 0x30u8)
+	}
+	out
+}
+
+fun DecodeWatchCreateInner(bs: Slice[U8], start: I64, end: I64) -> DecodedWatchCreate ! EtcdError {
+	var keyStart: I64 = 0
+	var keyEnd: I64 = 0
+	var rangeStart: I64 = 0
+	var rangeEnd: I64 = 0
+	var startRevision: I64 = 0
+	var prevKv = false
+	var watchId: I64 = 0
+	var pos = start
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated WatchCreateRequest.key"))
+				}
+				keyStart = sp.start
+				keyEnd = sp.end
+				pos = sp.end
+			}
+			0x12u8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated WatchCreateRequest.range_end"))
+				}
+				rangeStart = sp.start
+				rangeEnd = sp.end
+				pos = sp.end
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated WatchCreateRequest.start_revision"))
+				}
+				startRevision = vr.val as I64
+				pos = vr.next
+			}
+			0x30u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated WatchCreateRequest.prev_kv"))
+				}
+				prevKv = vr.val != 0u64
+				pos = vr.next
+			}
+			0x38u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated WatchCreateRequest.watch_id"))
+				}
+				watchId = vr.val as I64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0xCEu64, "WatchCreateRequest")
+			}
+		}
+	}
+	.Ok(DecodedWatchCreate{
+		key: CopySliceToList(bs, keyStart, keyEnd)
+		rangeEnd: CopySliceToList(bs, rangeStart, rangeEnd)
+		startRevision: startRevision
+		prevKv: prevKv
+		watchId: watchId
+	})
+}
+
+/// Decodes an `etcdserverpb.WatchRequest` expecting a `create_request` (field 1).
+pub fun DecodeWatchCreateRequest(data: List[U8], limits: EtcdLimits) -> DecodedWatchCreate ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "WatchRequest")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var out = DecodedWatchCreate{
+		key: []
+		rangeEnd: []
+		startRevision: 0
+		prevKv: false
+		watchId: 0
+	}
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated WatchRequest.create_request"))
+				}
+				out = try DecodeWatchCreateInner(bs, sp.start, sp.end)
+				pos = sp.end
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x02u64, "WatchRequest")
+			}
+		}
+	}
+	.Ok(out)
+}
+
+fun WatchEventWireSize(ev: WatchEvent) -> I64 {
+	var sz: I64 = 0
+	let et = ev.eventType.ToI32()
+	if et != 0 as I32 {
+		sz += 1 + VarintLenU64(et as U64)
+	}
+	let kvSz = KeyValueWireSize(ev.kv)
+	sz += 1 + VarintLenU64(kvSz as U64) + kvSz
+	if let .Some(prev) = ev.prevKv {
+		let pSz = KeyValueWireSize(prev)
+		sz += 1 + VarintLenU64(pSz as U64) + pSz
+	}
+	sz
+}
+
+fun AppendWatchEventRaw(out: List[U8], ev: WatchEvent) {
+	let et = ev.eventType.ToI32()
+	if et != 0 as I32 {
+		AppendVarintField(out, 0x08u8, et as U64)
+	}
+	let kvSz = KeyValueWireSize(ev.kv)
+	out.Push(0x12u8)
+	AppendVarintU64(out, kvSz as U64)
+	AppendKeyValueRaw(out, ev.kv)
+	if let .Some(prev) = ev.prevKv {
+		let pSz = KeyValueWireSize(prev)
+		out.Push(0x1Au8)
+		AppendVarintU64(out, pSz as U64)
+		AppendKeyValueRaw(out, prev)
+	}
+}
+
+/// Encodes a `mvccpb.Event`.
+pub fun EncodeWatchEvent(ev: WatchEvent) -> List[U8] {
+	let out = List[U8].WithCapacity(WatchEventWireSize(ev))
+	AppendWatchEventRaw(out, ev)
+	out
+}
+
+fun DecodeWatchEventSlice(
+	data: Slice[U8],
+	start: I64,
+	end: I64,
+	watchId: I64,
+	header: ResponseHeader,
+) -> WatchEvent ! EtcdError {
+	var evType: WatchEventType = .Put
+	var kv = KvPair.Empty()
+	var prevKv: ?KvPair = .None
+	var pos = start
+	for pos < end {
+		match data[pos] {
+			0x08u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated Event.type"))
+				}
+				evType = WatchEventType.FromI32(vr.val as I32)
+				pos = vr.next
+			}
+			0x12u8 => {
+				let sp = ReadLenDelimited(data, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated Event.kv"))
+				}
+				kv = try DecodeKeyValueSlice(data, sp.start, sp.end)
+				pos = sp.end
+			}
+			0x1Au8 => {
+				let sp = ReadLenDelimited(data, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated Event.prev_kv"))
+				}
+				prevKv = .Some(try DecodeKeyValueSlice(data, sp.start, sp.end))
+				pos = sp.end
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(data, pos, end, 0x0Eu64, "Event")
+			}
+		}
+	}
+	.Ok(WatchEvent{
+		eventType: evType
+		kv: kv
+		prevKv: prevKv
+		watchId: watchId
+		header: header
+	})
+}
+
+/// Encodes an `etcdserverpb.WatchResponse`.
+pub fun EncodeWatchResponse(resp: DecodedWatchResponse) -> List[U8] {
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	var totalSz: I64 = if hdrSz > 0 {
+		1 + VarintLenU64(hdrSz as U64) + hdrSz
+	} else {
+		0
+	}
+	if resp.watchId != 0 {
+		totalSz += 1 + VarintLenU64(resp.watchId as U64)
+	}
+	if resp.created {
+		totalSz += 2
+	}
+	if resp.canceled {
+		totalSz += 2
+	}
+	if resp.compactRevision != 0 {
+		totalSz += 1 + VarintLenU64(resp.compactRevision as U64)
+	}
+	let reasonBs = resp.cancelReason.Bytes()
+	if reasonBs.Len() > 0 {
+		totalSz += 1 + VarintLenU64(reasonBs.Len() as U64) + reasonBs.Len()
+	}
+	var i: I64 = 0
+	for i < resp.events.Len() {
+		let esz = WatchEventWireSize(resp.events[i])
+		totalSz += 1 + VarintLenU64(esz as U64) + esz
+		i += 1
+	}
+	let out = List[U8].WithCapacity(totalSz)
+	if hdrSz > 0 {
+		out.Push(0x0Au8)
+		AppendVarintU64(out, hdrSz as U64)
+		AppendResponseHeaderRaw(out, resp.header)
+	}
+	if resp.watchId != 0 {
+		AppendVarintField(out, 0x10u8, resp.watchId as U64)
+	}
+	if resp.created {
+		AppendBoolTrueField(out, 0x18u8)
+	}
+	if resp.canceled {
+		AppendBoolTrueField(out, 0x20u8)
+	}
+	if resp.compactRevision != 0 {
+		AppendVarintField(out, 0x28u8, resp.compactRevision as U64)
+	}
+	if reasonBs.Len() > 0 {
+		AppendBytesField(out, 0x32u8, reasonBs)
+	}
+	i = 0
+	for i < resp.events.Len() {
+		let ev = resp.events[i]
+		let esz = WatchEventWireSize(ev)
+		out.Push(0x5Au8)
+		AppendVarintU64(out, esz as U64)
+		AppendWatchEventRaw(out, ev)
+		i += 1
+	}
+	out
+}
+
+@Cold
+fun WatchEventsLimitErr(maxWatchEvents: I64) -> EtcdError {
+	EtcdError.LimitExceeded("WatchResponse events exceed maxWatchEvents " + maxWatchEvents.ToString())
+}
+
+/// Decodes an `etcdserverpb.WatchResponse`, enforcing `maxMessageBytes` and `maxWatchEvents`.
+pub fun DecodeWatchResponse(data: List[U8], limits: EtcdLimits) -> DecodedWatchResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "WatchResponse")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var header = ResponseHeader.Empty()
+	var watchId: I64 = 0
+	var created = false
+	var canceled = false
+	var compactRevision: I64 = 0
+	var cancelReason = ""
+	let events: List[WatchEvent] = []
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated WatchResponse.header"))
+				}
+				header = try DecodeResponseHeaderSlice(bs, sp.start, sp.end)
+				pos = sp.end
+			}
+			0x10u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated WatchResponse.watch_id"))
+				}
+				watchId = vr.val as I64
+				pos = vr.next
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated WatchResponse.created"))
+				}
+				created = vr.val != 0u64
+				pos = vr.next
+			}
+			0x20u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated WatchResponse.canceled"))
+				}
+				canceled = vr.val != 0u64
+				pos = vr.next
+			}
+			0x28u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated WatchResponse.compact_revision"))
+				}
+				compactRevision = vr.val as I64
+				pos = vr.next
+			}
+			0x32u8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated WatchResponse.cancel_reason"))
+				}
+				cancelReason = String.FromBytes(bs[sp.start..sp.end])
+				pos = sp.end
+			}
+			0x5Au8 => {
+				if events.Len() >= limits.maxWatchEvents {
+					return .Err(WatchEventsLimitErr(limits.maxWatchEvents))
+				}
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated WatchResponse.events"))
+				}
+				events.Push(try DecodeWatchEventSlice(bs, sp.start, sp.end, watchId, header))
+				pos = sp.end
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x87Eu64, "WatchResponse")
+			}
+		}
+	}
+	// Backfill watchId/header in case events arrived before fields 1 or 2 on the wire.
+	var i: I64 = 0
+	for i < events.Len() {
+		var ev = events[i]
+		ev.watchId = watchId
+		ev.header = header
+		events.Set(i, ev)
+		i += 1
+	}
+	.Ok(DecodedWatchResponse{
+		header: header
+		watchId: watchId
+		created: created
+		canceled: canceled
+		compactRevision: compactRevision
+		cancelReason: cancelReason
+		events: events
+	})
+}

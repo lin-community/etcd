@@ -20,7 +20,7 @@ Built on `lin-community/grpc`, `lin-community/protobuf`, and `lin-community/tls`
 
 ```toml
 [dependencies]
-"lin-community/etcd" = ">=0.1.4"
+"lin-community/etcd" = ">=0.1.6"
 ```
 
 ```bash
@@ -96,24 +96,24 @@ pub fun Main() -> I64 {
 | `PrefixRangeEnd` / `PrefixRangeEndInto` | Computes etcd v3 exclusive range end for binary/UTF-8 prefixes (handles all-`0xFF` & empty; `*Into` is zero-alloc) |
 | `*Into` / `DecodeRangeResponseSlice` | Zero-alloc reusable protobuf encoders (`EncodePutRequestInto`, `EncodeRangeRequestInto`, `EncodeRangeResponseInto`) and direct slice decoder (`DecodeRangeResponseSlice`) |
 
-## Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`, `samples=5, time=200ms`)
+## Benchmarks (`Lin 0.22.0`, Apple Silicon `aarch64-macos`, `--opt speed --samples 3 --time 100ms`)
 
-Measured with `lin bench . --samples 5 --time 200ms`:
+Measured with `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .` (`0.1.5` baseline vs `0.1.6`):
 
-| Benchmark | `0.1.3` Baseline | `0.1.4` | Speedup | Alloc / Op (`0.1.3` → `0.1.4`) |
+| Benchmark | `0.1.5` Baseline | `0.1.6` | Delta | Alloc / Op (`0.1.5` → `0.1.6`) |
 | :--- | ---: | ---: | ---: | :--- |
-| `BenchEncodePutReqInto` (reusable `List[U8]`) | `1.2 us` | **`178.4 ns`** | **6.73x** | `344 B / 6` → **`0 B / 0`** |
-| `BenchPrefixRangeEndInto` (reusable `List[U8]`) | `204.4 ns` | **`42.6 ns`** | **4.80x** | `64 B / 2` → **`0 B / 0`** |
-| `BenchEncodePutReq` | `1.2 us` | **`419.3 ns`** | **2.86x** | `344 B / 6` → **`125 B / 2`** |
-| `BenchDecodeRangeResp` (`4` KVs) | `5.8 us` | **`3.0 us`** | **1.93x** | `1.2 KB / 26` → **`879 B / 18`** |
-| `BenchLoopbackPutGet` (HTTP/2 + gRPC loopback) | `175.7 us` | **`164.7 us`** | **1.07x** | `60.3 KB / 352` → **`58.2 KB / 311`** |
-| `BenchPrefixRangeEnd` | `204.4 ns` | `219.5 ns` | `0.93x` | `64 B / 2` |
+| `BenchEncodePutReqInto` (reusable `List[U8]`) | `192.9 ns` | **`165.8 ns`** | **`-14.0%`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchDecodeRangeResp` (`4` KVs) | `3.2 us` | **`2.9 us`** | **`-9.0%`** | `878 B / 18` → **`882 B / 18`** |
+| `BenchEncodePutReq` | `444.8 ns` | **`419.3 ns`** | **`-5.7%`** | `126 B / 2` → **`125 B / 2`** |
+| `BenchPrefixRangeEndInto` (reusable `List[U8]`) | `46.6 ns` | **`44.9 ns`** | **`-3.7%`** | `0 B / 0` → **`0 B / 0`** |
+| `BenchPrefixRangeEnd` | `234.9 ns` | `237.8 ns` | `+1.2%` | `64 B / 2` → `64 B / 2` |
+| `BenchLoopbackPutGet` (HTTP/2 + gRPC loopback) | `115.0 us` | `116.5 us` | `+1.3%` | `11.2 KB / 208` → **`10.4 KB / 193`** |
 
 ## Known Limitations
 
-- Single-endpoint direct connection in `0.1.0` (no multi-endpoint automatic failover or client-side load balancing).
+- Single-endpoint direct connection (no multi-endpoint automatic failover or client-side load balancing).
 - Does not include automatic background Auth JWT token renewal or cluster/member administrative RPCs.
-- Mutual TLS (mTLS client certificates) is not yet exposed by the underlying `lin-community/tls 0.2.1` client config.
+- Mutual TLS (mTLS client certificates) is not yet exposed in `EtcdConfig`.
 
 ## License
 

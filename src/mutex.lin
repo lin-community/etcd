@@ -8,19 +8,64 @@
 
 import std.time
 
+struct EtcdMutexLockState {
+	leaseId: I64
+	held: Bool
+}
+
 struct EtcdMutexState {
 	client: EtcdClient
 	key: String
 	ownerValue: String
 	ttlSeconds: I64
-	mu: Channel[Bool]
-	leaseId: I64
-	held: Bool
+	lock: Mutex[EtcdMutexLockState]
 }
 
 /// Distributed mutual exclusion lock backed by an etcd v3 Lease and atomic `Txn` CAS.
 pub struct EtcdMutex {
 	state: ^EtcdMutexState
+}
+
+fun WaitForWatchDelete(
+	stream: WatchStream,
+	key: String,
+	start: time.Instant,
+	timeoutMs: I64,
+	waitMs: I64,
+) -> Unit ! EtcdError {
+	for {
+		var stepWait = waitMs
+		if timeoutMs > 0 {
+			let rem = timeoutMs - start.Elapsed().AsMillis()
+			if rem <= 0 {
+				return .Err(EtcdError.Timeout("mutex Lock timed out: " + key))
+			}
+			if rem < stepWait {
+				stepWait = rem
+			}
+		}
+		// Enforce >= 50ms socket timeout floor on Windows Winsock when budget allows.
+		let effWait = if stepWait < 50 && (timeoutMs == 0 || timeoutMs - start.Elapsed().AsMillis() >= 50) {
+			50
+		} else {
+			stepWait
+		}
+		match stream.NextEvent(effWait) {
+			.Ok(.Some(ev)) => {
+				if ev.eventType == .Delete {
+					return .Ok(.())
+				}
+			}
+			.Ok(.None) => return .Ok(.())
+			.Err(e) => {
+				if e.kind == .Timeout {
+					return .Ok(.())
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
 }
 
 def EtcdMutex {
@@ -42,16 +87,12 @@ def EtcdMutex {
 		if ttlSeconds <= 0 {
 			return .Err(EtcdError.InvalidConfig("mutex ttlSeconds must be > 0"))
 		}
-		let mu = Channel[Bool].New(1)
-		_ = mu.TrySend(true)
 		let st = box EtcdMutexState{
 			client: client
 			key: key
 			ownerValue: ownerValue
 			ttlSeconds: ttlSeconds
-			mu: mu
-			leaseId: 0
-			held: false
+			lock: Mutex[EtcdMutexLockState].New(EtcdMutexLockState{ leaseId: 0; held: false })
 		}
 		.Ok(EtcdMutex{ state: st })
 	}
@@ -63,27 +104,16 @@ def EtcdMutex {
 
 	/// Returns the currently active lease ID (`0` when unlocked).
 	pub fun LeaseId(self) -> I64 {
-		let mu = self.state.mu
-		AcquireLock(mu)
-		let id = self.state.leaseId
-		ReleaseLock(mu)
-		id
+		self.state.lock.With { ls => ls.leaseId }
 	}
 
 	/// Returns `true` if this handle currently holds the lock.
 	pub fun IsHeld(self) -> Bool {
-		let mu = self.state.mu
-		AcquireLock(mu)
-		let h = self.state.held
-		ReleaseLock(mu)
-		h
+		self.state.lock.With { ls => ls.held }
 	}
 
 	fun TryLockWithRevision(self) -> struct(Bool, I64) ! EtcdError {
-		let mu = self.state.mu
-		AcquireLock(mu)
-		let alreadyHeld = self.state.held
-		ReleaseLock(mu)
+		let alreadyHeld = self.state.lock.With { ls => ls.held }
 		if alreadyHeld {
 			return .Err(EtcdError.LockHeld("mutex already held by this handle: " + self.state.key))
 		}
@@ -113,10 +143,11 @@ def EtcdMutex {
 		}
 
 		if txnResp.succeeded {
-			AcquireLock(mu)
-			self.state.leaseId = lease.id
-			self.state.held = true
-			ReleaseLock(mu)
+			let acquiredId = lease.id
+			self.state.lock.With { ls =>
+				ls.leaseId = acquiredId
+				ls.held = true
+			}
 			return .Ok(.(true, txnResp.header.revision))
 		}
 
@@ -162,45 +193,9 @@ def EtcdMutex {
 			}
 			match self.state.client.Watch(self.state.key, wOpts) {
 				.Ok(stream) => {
-					for {
-						var stepWait = waitMs
-						if timeoutMs > 0 {
-							let rem2 = timeoutMs - start.Elapsed().AsMillis()
-							if rem2 <= 0 {
-								stream.Cancel()
-								return .Err(EtcdError.Timeout("mutex Lock timed out: " + self.state.key))
-							}
-							if rem2 < stepWait {
-								stepWait = rem2
-							}
-						}
-						// Enforce >= 50ms socket timeout floor on Windows Winsock when budget allows.
-						let effWait = if stepWait < 50 && (timeoutMs == 0 || timeoutMs - start.Elapsed().AsMillis() >= 50) {
-							50
-						} else {
-							stepWait
-						}
-						match stream.NextEvent(effWait) {
-							.Ok(evOpt) => {
-								match evOpt {
-									.Some(ev) => {
-										if ev.eventType == .Delete {
-											break
-										}
-									}
-									.None => break
-								}
-							}
-							.Err(e) => {
-								if e.kind == .Timeout {
-									break
-								}
-								stream.Cancel()
-								return .Err(e)
-							}
-						}
-					}
+					let waitRes = WaitForWatchDelete(stream, self.state.key, start, timeoutMs, waitMs)
 					stream.Cancel()
+					try waitRes
 				}
 				.Err(_) => {
 					let sleepMs = if waitMs > 25 { 25 } else { waitMs }
@@ -213,15 +208,14 @@ def EtcdMutex {
 
 	/// Releases the lock by deleting the lock key and revoking the attached lease (idempotent when unlocked).
 	pub fun Unlock(self) -> Unit ! EtcdError {
-		let mu = self.state.mu
-		AcquireLock(mu)
-		let wasHeld = self.state.held
-		let leaseId = self.state.leaseId
-		self.state.held = false
-		self.state.leaseId = 0
-		ReleaseLock(mu)
+		let prev: struct(Bool, I64) = self.state.lock.With { ls =>
+			let p = .(ls.held, ls.leaseId)
+			ls.held = false
+			ls.leaseId = 0
+			p
+		}
 
-		if !wasHeld {
+		if !prev.0 {
 			return .Ok(.())
 		}
 
@@ -229,8 +223,8 @@ def EtcdMutex {
 		if let .Err(e) = self.state.client.Delete(self.state.key) {
 			firstErr = .Some(e)
 		}
-		if leaseId > 0 {
-			if let .Err(e) = self.state.client.RevokeLease(leaseId) {
+		if prev.1 > 0 {
+			if let .Err(e) = self.state.client.RevokeLease(prev.1) {
 				if firstErr == .None {
 					firstErr = .Some(e)
 				}

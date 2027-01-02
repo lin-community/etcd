@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_NET`]
+## Module `etcd` [Requires: `HAS_NET`]
 Pure-Lin etcd v3 client (`EtcdClient`) over HTTP/2 + gRPC (`h2c` and verified TLS 1.3).
 - `pub struct EtcdClient { /* private fields */ }` — Thread-safe pure-Lin etcd v3 client supporting KV, Txn, Lease, and incremental Watch streams.
 - `pub fun EtcdClient.Connect(cfg: EtcdConfig) -> Result[EtcdClient,EtcdError]` — Validates `cfg` and connects to the configured etcd v3 endpoint over h2c or verified TLS 1.3.
@@ -68,20 +68,17 @@ Pure-Lin etcd v3 client (`EtcdClient`) over HTTP/2 + gRPC (`h2c` and verified TL
 - `pub fun EtcdMutex.TryLock(self) -> Result[Unit,EtcdError]` — Attempts a single non-blocking atomic Lease + `Txn` CAS lock acquisition.
 - `pub fun EtcdMutex.Lock(self, timeoutMs: I64) -> Result[Unit,EtcdError]` — Acquires the lock, waiting up to `timeoutMs` milliseconds (`0` = wait indefinitely) via incremental Watch.
 - `pub fun EtcdMutex.Unlock(self) -> Result[Unit,EtcdError]` — Releases the lock by deleting the lock key and revoking the attached lease (idempotent when unlocked).
+- `pub fun PrefixRangeEndInto(prefix: Slice[U8], out: List[U8])` — Computes the exclusive upper bound `range_end` for an etcd v3 prefix query into `out`
 - `pub fun PrefixRangeEnd(prefix: List[U8]) -> List[U8]` — Computes the exclusive upper bound `range_end` for an etcd v3 prefix query.
 - `pub fun PrefixRangeEndStr(prefix: String) -> List[U8]` — Convenience helper computing `PrefixRangeEnd` directly from a UTF-8 `String` prefix.
+- `pub fun EncodeDeleteRangeRequest(key: List[U8], rangeEnd: List[U8], prevKv: Bool) -> List[U8]` — Encodes an `etcdserverpb.DeleteRangeRequest`.
+- `pub fun DecodeDeleteRangeRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],List[U8],Bool),EtcdError]` — Decodes an `etcdserverpb.DeleteRangeRequest` into `(key, rangeEnd, prevKv)`.
+- `pub fun EncodeDeleteRangeResponse(resp: DeleteResponse) -> List[U8]` — Encodes an `etcdserverpb.DeleteRangeResponse`.
+- `pub fun DecodeDeleteRangeResponse(data: List[U8], limits: EtcdLimits) -> Result[DeleteResponse,EtcdError]` — Decodes an `etcdserverpb.DeleteRangeResponse`, enforcing `limits.maxMessageBytes`.
 - `pub fun EncodeResponseHeader(h: ResponseHeader) -> List[U8]` — Encodes an `etcdserverpb.ResponseHeader`.
 - `pub fun DecodeResponseHeaderReader(var r: protobuf.ProtoReader) -> Result[ResponseHeader,EtcdError]` — Decodes an `etcdserverpb.ResponseHeader` from a bounded `ProtoReader`.
 - `pub fun EncodeKeyValue(kv: KvPair) -> List[U8]` — Encodes a `mvccpb.KeyValue`.
 - `pub fun DecodeKeyValueReader(var r: protobuf.ProtoReader) -> Result[KvPair,EtcdError]` — Decodes a `mvccpb.KeyValue` from a bounded `ProtoReader`.
-- `pub fun EncodeRangeRequest(key: List[U8], opts: RangeOptions) -> List[U8]` — Encodes an `etcdserverpb.RangeRequest`.
-- `pub fun DecodeRangeRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],RangeOptions),EtcdError]` — Decodes an `etcdserverpb.RangeRequest` into `(key, RangeOptions)`.
-- `pub fun EncodeRangeResponse(resp: RangeResponse) -> List[U8]` — Encodes an `etcdserverpb.RangeResponse`.
-- `pub fun DecodeRangeResponse(data: List[U8], limits: EtcdLimits) -> Result[RangeResponse,EtcdError]` — Decodes an `etcdserverpb.RangeResponse`, enforcing `limits.maxMessageBytes`.
-- `pub fun EncodePutRequest(key: List[U8], value: List[U8], opts: PutOptions) -> List[U8]` — Encodes an `etcdserverpb.PutRequest`.
-- `pub fun DecodePutRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],List[U8],PutOptions),EtcdError]` — Decodes an `etcdserverpb.PutRequest` into `(key, value, PutOptions)`.
-- `pub fun EncodePutResponse(resp: PutResponse) -> List[U8]` — Encodes an `etcdserverpb.PutResponse`.
-- `pub fun DecodePutResponse(data: List[U8], limits: EtcdLimits) -> Result[PutResponse,EtcdError]` — Decodes an `etcdserverpb.PutResponse`, enforcing `limits.maxMessageBytes`.
 - `pub fun EncodeLeaseGrantRequest(ttlSeconds: I64, leaseId: I64) -> List[U8]` — Encodes an `etcdserverpb.LeaseGrantRequest`.
 - `pub fun DecodeLeaseGrantRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(I64,I64),EtcdError]` — Decodes an `etcdserverpb.LeaseGrantRequest` into `(ttlSeconds, leaseId)`.
 - `pub fun EncodeLeaseGrantResponse(resp: LeaseGrantResponse) -> List[U8]` — Encodes an `etcdserverpb.LeaseGrantResponse`.
@@ -92,6 +89,22 @@ Pure-Lin etcd v3 client (`EtcdClient`) over HTTP/2 + gRPC (`h2c` and verified TL
 - `pub fun DecodeLeaseRevokeResponse(data: List[U8], limits: EtcdLimits) -> Result[LeaseRevokeResponse,EtcdError]` — Decodes an `etcdserverpb.LeaseRevokeResponse`.
 - `pub fun EncodeLeaseKeepAliveResponse(resp: LeaseKeepAliveResponse) -> List[U8]` — Encodes an `etcdserverpb.LeaseKeepAliveResponse`.
 - `pub fun DecodeLeaseKeepAliveResponse(data: List[U8], limits: EtcdLimits) -> Result[LeaseKeepAliveResponse,EtcdError]` — Decodes an `etcdserverpb.LeaseKeepAliveResponse`.
+- `pub fun EncodePutRequestInto(key: Slice[U8], value: Slice[U8], opts: PutOptions, out: List[U8])` — Encodes an `etcdserverpb.PutRequest` directly into `out` (clearing `out` first).
+- `pub fun EncodePutRequest(key: List[U8], value: List[U8], opts: PutOptions) -> List[U8]` — Encodes an `etcdserverpb.PutRequest`.
+- `pub fun DecodePutRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],List[U8],PutOptions),EtcdError]` — Decodes an `etcdserverpb.PutRequest` into `(key, value, PutOptions)`.
+- `pub fun EncodePutResponse(resp: PutResponse) -> List[U8]` — Encodes an `etcdserverpb.PutResponse`.
+- `pub fun DecodePutResponse(data: List[U8], limits: EtcdLimits) -> Result[PutResponse,EtcdError]` — Decodes an `etcdserverpb.PutResponse`, enforcing `limits.maxMessageBytes`.
+- `pub fun EncodeRangeRequestInto(key: Slice[U8], opts: RangeOptions, out: List[U8])` — Encodes an `etcdserverpb.RangeRequest` into `out` (clearing `out` first).
+- `pub fun EncodeRangeRequest(key: List[U8], opts: RangeOptions) -> List[U8]` — Encodes an `etcdserverpb.RangeRequest`.
+- `pub fun DecodeRangeRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],RangeOptions),EtcdError]` — Decodes an `etcdserverpb.RangeRequest` into `(key, RangeOptions)`.
+- `pub fun EncodeRangeResponseInto(resp: RangeResponse, out: List[U8])` — Encodes an `etcdserverpb.RangeResponse` into `out` (clearing `out` first) with zero sub-message allocations.
+- `pub fun EncodeRangeResponse(resp: RangeResponse) -> List[U8]` — Encodes an `etcdserverpb.RangeResponse`.
+- `pub fun DecodeRangeResponseSlice(data: Slice[U8], limits: EtcdLimits) -> Result[RangeResponse,EtcdError]` — Decodes an `etcdserverpb.RangeResponse` directly from `data: Slice[U8]`, enforcing `limits.maxMessageBytes`.
+- `pub fun DecodeRangeResponse(data: List[U8], limits: EtcdLimits) -> Result[RangeResponse,EtcdError]` — Decodes an `etcdserverpb.RangeResponse`, enforcing `limits.maxMessageBytes`.
+- `pub fun EncodeTxnRequest(req: TxnRequest) -> List[U8]` — Encodes an `etcdserverpb.TxnRequest`.
+- `pub fun DecodeTxnRequest(data: List[U8], limits: EtcdLimits) -> Result[TxnRequest,EtcdError]` — Decodes an `etcdserverpb.TxnRequest`, enforcing `limits.maxMessageBytes`.
+- `pub fun EncodeTxnResponse(resp: TxnResponse) -> List[U8]` — Encodes an `etcdserverpb.TxnResponse`.
+- `pub fun DecodeTxnResponse(data: List[U8], limits: EtcdLimits) -> Result[TxnResponse,EtcdError]` — Decodes an `etcdserverpb.TxnResponse`, enforcing `limits.maxMessageBytes`.
 - `pub struct DecodedWatchCreate { pub key: List[U8] pub rangeEnd: List[U8] pub startRevision: I64 pub prevKv: Bool pub watchId: I64 }` — Wire-level decoded `WatchCreateRequest` fields.
 - `pub struct DecodedWatchResponse { pub header: ResponseHeader pub watchId: I64 pub created: Bool pub canceled: Bool pub compactRevision: I64 pub cancelReason: String pub events: List[WatchEvent] }` — Wire-level decoded `WatchResponse` frame.
 - `pub fun EncodeWatchCreateRequest(key: List[U8], opts: WatchOptions) -> List[U8]` — Encodes an `etcdserverpb.WatchRequest` containing a `WatchCreateRequest`.
@@ -99,14 +112,6 @@ Pure-Lin etcd v3 client (`EtcdClient`) over HTTP/2 + gRPC (`h2c` and verified TL
 - `pub fun EncodeWatchEvent(ev: WatchEvent) -> List[U8]` — Encodes a `mvccpb.Event`.
 - `pub fun EncodeWatchResponse(resp: DecodedWatchResponse) -> List[U8]` — Encodes an `etcdserverpb.WatchResponse`.
 - `pub fun DecodeWatchResponse(data: List[U8], limits: EtcdLimits) -> Result[DecodedWatchResponse,EtcdError]` — Decodes an `etcdserverpb.WatchResponse`, enforcing `maxMessageBytes` and `maxWatchEvents`.
-- `pub fun EncodeDeleteRangeRequest(key: List[U8], rangeEnd: List[U8], prevKv: Bool) -> List[U8]` — Encodes an `etcdserverpb.DeleteRangeRequest`.
-- `pub fun DecodeDeleteRangeRequest(data: List[U8], limits: EtcdLimits) -> Result[AnonPos(List[U8],List[U8],Bool),EtcdError]` — Decodes an `etcdserverpb.DeleteRangeRequest` into `(key, rangeEnd, prevKv)`.
-- `pub fun EncodeDeleteRangeResponse(resp: DeleteResponse) -> List[U8]` — Encodes an `etcdserverpb.DeleteRangeResponse`.
-- `pub fun DecodeDeleteRangeResponse(data: List[U8], limits: EtcdLimits) -> Result[DeleteResponse,EtcdError]` — Decodes an `etcdserverpb.DeleteRangeResponse`, enforcing `limits.maxMessageBytes`.
-- `pub fun EncodeTxnRequest(req: TxnRequest) -> List[U8]` — Encodes an `etcdserverpb.TxnRequest`.
-- `pub fun DecodeTxnRequest(data: List[U8], limits: EtcdLimits) -> Result[TxnRequest,EtcdError]` — Decodes an `etcdserverpb.TxnRequest`, enforcing `limits.maxMessageBytes`.
-- `pub fun EncodeTxnResponse(resp: TxnResponse) -> List[U8]` — Encodes an `etcdserverpb.TxnResponse`.
-- `pub fun DecodeTxnResponse(data: List[U8], limits: EtcdLimits) -> Result[TxnResponse,EtcdError]` — Decodes an `etcdserverpb.TxnResponse`, enforcing `limits.maxMessageBytes`.
 - `pub const METHOD_KV_RANGE: String` — Canonical etcd v3 gRPC service method paths.
 - `pub const METHOD_KV_PUT: String` — Canonical etcd v3 gRPC service method paths.
 - `pub const METHOD_KV_DELETE_RANGE: String` — Canonical etcd v3 gRPC service method paths.

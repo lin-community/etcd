@@ -1,0 +1,326 @@
+//! Sans-IO etcd v3 protobuf codecs for `etcdserverpb.ResponseHeader` and `mvccpb.KeyValue`.
+
+import protobuf
+
+// ============================================================================
+// ResponseHeader Wire Sizing, Encoding & Decoding
+// ============================================================================
+
+@NoGC
+fun ResponseHeaderWireSize(h: ResponseHeader) -> I64 {
+	var sz: I64 = 0
+	if h.clusterId != 0u64 {
+		sz += 1 + VarintLenU64(h.clusterId)
+	}
+	if h.memberId != 0u64 {
+		sz += 1 + VarintLenU64(h.memberId)
+	}
+	if h.revision != 0 {
+		sz += 1 + VarintLenU64(h.revision as U64)
+	}
+	if h.raftTerm != 0u64 {
+		sz += 1 + VarintLenU64(h.raftTerm)
+	}
+	sz
+}
+
+fun AppendResponseHeaderRaw(out: List[U8], h: ResponseHeader) {
+	if h.clusterId != 0u64 {
+		AppendVarintField(out, 0x08u8, h.clusterId)
+	}
+	if h.memberId != 0u64 {
+		AppendVarintField(out, 0x10u8, h.memberId)
+	}
+	if h.revision != 0 {
+		AppendVarintField(out, 0x18u8, h.revision as U64)
+	}
+	if h.raftTerm != 0u64 {
+		AppendVarintField(out, 0x20u8, h.raftTerm)
+	}
+}
+
+fun DecodeResponseHeaderSlice(data: Slice[U8], start: I64, end: I64) -> ResponseHeader ! EtcdError {
+	var h = ResponseHeader.Empty()
+	var pos = start
+	for pos < end {
+		match data[pos] {
+			0x08u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated cluster_id"))
+				}
+				h.clusterId = vr.val
+				pos = vr.next
+			}
+			0x10u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated member_id"))
+				}
+				h.memberId = vr.val
+				pos = vr.next
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated revision"))
+				}
+				h.revision = vr.val as I64
+				pos = vr.next
+			}
+			0x20u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated raft_term"))
+				}
+				h.raftTerm = vr.val
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(data, pos, end, 0x1Eu64, "ResponseHeader")
+			}
+		}
+	}
+	.Ok(h)
+}
+
+/// Encodes an `etcdserverpb.ResponseHeader`.
+pub fun EncodeResponseHeader(h: ResponseHeader) -> List[U8] {
+	let sz = ResponseHeaderWireSize(h)
+	let out = List[U8].WithCapacity(sz)
+	AppendResponseHeaderRaw(out, h)
+	out
+}
+
+/// Decodes an `etcdserverpb.ResponseHeader` from a bounded `ProtoReader`.
+pub fun DecodeResponseHeaderReader(var r: protobuf.ProtoReader) -> ResponseHeader ! EtcdError {
+	var h = ResponseHeader.Empty()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				h.clusterId = match r.ReadUInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				h.memberId = match r.ReadUInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				h.revision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				h.raftTerm = match r.ReadUInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(h)
+}
+
+// ============================================================================
+// mvccpb.KeyValue Wire Sizing, Encoding & Decoding
+// ============================================================================
+
+fun KeyValueWireSize(kv: KvPair) -> I64 {
+	var sz: I64 = 0
+	let kLen = kv.key.Len()
+	if kLen > 0 {
+		sz += 1 + VarintLenU64(kLen as U64) + kLen
+	}
+	if kv.createRevision != 0 {
+		sz += 1 + VarintLenU64(kv.createRevision as U64)
+	}
+	if kv.modRevision != 0 {
+		sz += 1 + VarintLenU64(kv.modRevision as U64)
+	}
+	if kv.version != 0 {
+		sz += 1 + VarintLenU64(kv.version as U64)
+	}
+	let vLen = kv.value.Len()
+	if vLen > 0 {
+		sz += 1 + VarintLenU64(vLen as U64) + vLen
+	}
+	if kv.lease != 0 {
+		sz += 1 + VarintLenU64(kv.lease as U64)
+	}
+	sz
+}
+
+fun AppendKeyValueRaw(out: List[U8], kv: KvPair) {
+	if kv.key.Len() > 0 {
+		AppendBytesField(out, 0x0Au8, kv.key.AsSlice())
+	}
+	if kv.createRevision != 0 {
+		AppendVarintField(out, 0x10u8, kv.createRevision as U64)
+	}
+	if kv.modRevision != 0 {
+		AppendVarintField(out, 0x18u8, kv.modRevision as U64)
+	}
+	if kv.version != 0 {
+		AppendVarintField(out, 0x20u8, kv.version as U64)
+	}
+	if kv.value.Len() > 0 {
+		AppendBytesField(out, 0x2Au8, kv.value.AsSlice())
+	}
+	if kv.lease != 0 {
+		AppendVarintField(out, 0x30u8, kv.lease as U64)
+	}
+}
+
+fun DecodeKeyValueSlice(data: Slice[U8], start: I64, end: I64) -> KvPair ! EtcdError {
+	var keyStart: I64 = 0
+	var keyEnd: I64 = 0
+	var valStart: I64 = 0
+	var valEnd: I64 = 0
+	var createRev: I64 = 0
+	var modRev: I64 = 0
+	var ver: I64 = 0
+	var lease: I64 = 0
+	var pos = start
+	for pos < end {
+		match data[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(data, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated key"))
+				}
+				keyStart = sp.start
+				keyEnd = sp.end
+				pos = sp.end
+			}
+			0x10u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated create_revision"))
+				}
+				createRev = vr.val as I64
+				pos = vr.next
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated mod_revision"))
+				}
+				modRev = vr.val as I64
+				pos = vr.next
+			}
+			0x20u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated version"))
+				}
+				ver = vr.val as I64
+				pos = vr.next
+			}
+			0x2Au8 => {
+				let sp = ReadLenDelimited(data, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated value"))
+				}
+				valStart = sp.start
+				valEnd = sp.end
+				pos = sp.end
+			}
+			0x30u8 => {
+				let vr = ReadVarintBounded(data, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated lease"))
+				}
+				lease = vr.val as I64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(data, pos, end, 0x7Eu64, "KeyValue")
+			}
+		}
+	}
+	.Ok(KvPair{
+		key: CopySliceToList(data, keyStart, keyEnd)
+		value: CopySliceToList(data, valStart, valEnd)
+		createRevision: createRev
+		modRevision: modRev
+		version: ver
+		lease: lease
+	})
+}
+
+/// Encodes a `mvccpb.KeyValue`.
+pub fun EncodeKeyValue(kv: KvPair) -> List[U8] {
+	let sz = KeyValueWireSize(kv)
+	let out = List[U8].WithCapacity(sz)
+	AppendKeyValueRaw(out, kv)
+	out
+}
+
+/// Decodes a `mvccpb.KeyValue` from a bounded `ProtoReader`.
+pub fun DecodeKeyValueReader(var r: protobuf.ProtoReader) -> KvPair ! EtcdError {
+	var kv = KvPair.Empty()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				kv.key = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				kv.createRevision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				kv.modRevision = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				kv.version = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			5 => {
+				kv.value = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			6 => {
+				kv.lease = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(kv)
+}

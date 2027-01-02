@@ -1,0 +1,263 @@
+//! Sans-IO etcd v3 protobuf codecs for `KV.Put` (`PutRequest` / `PutResponse`).
+
+import protobuf
+
+/// Encodes an `etcdserverpb.PutRequest` directly into `out` (clearing `out` first).
+pub fun EncodePutRequestInto(key: Slice[U8], value: Slice[U8], opts: PutOptions, out: List[U8]) {
+	out.Clear()
+	out.Reserve(key.Len() + value.Len() + 28)
+	if key.Len() > 0 {
+		AppendBytesField(out, 0x0Au8, key)
+	}
+	if value.Len() > 0 {
+		AppendBytesField(out, 0x12u8, value)
+	}
+	if opts.lease != 0 {
+		AppendVarintField(out, 0x18u8, opts.lease as U64)
+	}
+	if opts.prevKv {
+		AppendBoolTrueField(out, 0x20u8)
+	}
+	if opts.ignoreValue {
+		AppendBoolTrueField(out, 0x28u8)
+	}
+	if opts.ignoreLease {
+		AppendBoolTrueField(out, 0x30u8)
+	}
+}
+
+/// Encodes an `etcdserverpb.PutRequest`.
+pub fun EncodePutRequest(key: List[U8], value: List[U8], opts: PutOptions) -> List[U8] {
+	let out = List[U8].WithCapacity(key.Len() + value.Len() + 28)
+	EncodePutRequestInto(key.AsSlice(), value.AsSlice(), opts, out)
+	out
+}
+
+/// Decodes an `etcdserverpb.PutRequest` into `(key, value, PutOptions)`.
+pub fun DecodePutRequest(data: List[U8], limits: EtcdLimits) -> struct(List[U8], List[U8], PutOptions) ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "PutRequest")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var keyStart: I64 = 0
+	var keyEnd: I64 = 0
+	var valStart: I64 = 0
+	var valEnd: I64 = 0
+	var lease: I64 = 0
+	var prevKv = false
+	var ignoreValue = false
+	var ignoreLease = false
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated PutRequest.key"))
+				}
+				keyStart = sp.start
+				keyEnd = sp.end
+				pos = sp.end
+			}
+			0x12u8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated PutRequest.value"))
+				}
+				valStart = sp.start
+				valEnd = sp.end
+				pos = sp.end
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated PutRequest.lease"))
+				}
+				lease = vr.val as I64
+				pos = vr.next
+			}
+			0x20u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated PutRequest.prev_kv"))
+				}
+				prevKv = vr.val != 0u64
+				pos = vr.next
+			}
+			0x28u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated PutRequest.ignore_value"))
+				}
+				ignoreValue = vr.val != 0u64
+				pos = vr.next
+			}
+			0x30u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated PutRequest.ignore_lease"))
+				}
+				ignoreLease = vr.val != 0u64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x7Eu64, "PutRequest")
+			}
+		}
+	}
+	.Ok(.(CopySliceToList(bs, keyStart, keyEnd), CopySliceToList(bs, valStart, valEnd), PutOptions{
+		lease: lease
+		prevKv: prevKv
+		ignoreValue: ignoreValue
+		ignoreLease: ignoreLease
+	}))
+}
+
+fun DecodePutRequestReader(var r: protobuf.ProtoReader) -> struct(List[U8], List[U8], PutOptions) ! EtcdError {
+	var key: List[U8] = []
+	var value: List[U8] = []
+	var opts = PutOptions.Default()
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				key = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			2 => {
+				value = match r.ReadBytes() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			3 => {
+				opts.lease = match r.ReadInt64() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			4 => {
+				opts.prevKv = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			5 => {
+				opts.ignoreValue = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			6 => {
+				opts.ignoreLease = match r.ReadBool() {
+					.Ok(v) => v
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(.(key, value, opts))
+}
+
+/// Encodes an `etcdserverpb.PutResponse`.
+pub fun EncodePutResponse(resp: PutResponse) -> List[U8] {
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	var totalSz: I64 = if hdrSz > 0 {
+		1 + VarintLenU64(hdrSz as U64) + hdrSz
+	} else {
+		0
+	}
+	var prevSz: I64 = 0
+	if let .Some(prev) = resp.prevKv {
+		prevSz = KeyValueWireSize(prev)
+		totalSz += 1 + VarintLenU64(prevSz as U64) + prevSz
+	}
+	let out = List[U8].WithCapacity(totalSz)
+	if hdrSz > 0 {
+		out.Push(0x0Au8)
+		AppendVarintU64(out, hdrSz as U64)
+		AppendResponseHeaderRaw(out, resp.header)
+	}
+	if let .Some(prev) = resp.prevKv {
+		out.Push(0x12u8)
+		AppendVarintU64(out, prevSz as U64)
+		AppendKeyValueRaw(out, prev)
+	}
+	out
+}
+
+/// Decodes an `etcdserverpb.PutResponse`, enforcing `limits.maxMessageBytes`.
+pub fun DecodePutResponse(data: List[U8], limits: EtcdLimits) -> PutResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "PutResponse")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var header = ResponseHeader.Empty()
+	var prevKv: ?KvPair = .None
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated PutResponse.header"))
+				}
+				header = try DecodeResponseHeaderSlice(bs, sp.start, sp.end)
+				pos = sp.end
+			}
+			0x12u8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated PutResponse.prev_kv"))
+				}
+				prevKv = .Some(try DecodeKeyValueSlice(bs, sp.start, sp.end))
+				pos = sp.end
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x06u64, "PutResponse")
+			}
+		}
+	}
+	.Ok(PutResponse{ header: header; prevKv: prevKv })
+}
+
+fun DecodePutResponseReader(var r: protobuf.ProtoReader) -> PutResponse ! EtcdError {
+	var header = ResponseHeader.Empty()
+	var prevKv: ?KvPair = .None
+	for !r.IsEof() {
+		let tag = match r.ReadTag() {
+			.Ok(t) => t
+			.Err(e) => return .Err(MapProtoErr(e))
+		}
+		match tag.fieldNumber as I64 {
+			1 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				header = try DecodeResponseHeaderReader(var sub)
+			}
+			2 => {
+				var sub = match r.ReadSubReader() {
+					.Ok(sr) => sr
+					.Err(e) => return .Err(MapProtoErr(e))
+				}
+				prevKv = .Some(try DecodeKeyValueReader(var sub))
+			}
+			_ => {
+				if let .Err(e) = r.SkipFieldTagged(tag) {
+					return .Err(MapProtoErr(e))
+				}
+			}
+		}
+	}
+	.Ok(PutResponse{ header: header; prevKv: prevKv })
+}

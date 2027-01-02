@@ -1,0 +1,292 @@
+//! Sans-IO etcd v3 protobuf binary wire codec for Lease messages.
+
+/// Encodes an `etcdserverpb.LeaseGrantRequest`.
+pub fun EncodeLeaseGrantRequest(ttlSeconds: I64, leaseId: I64) -> List[U8] {
+	var sz: I64 = 0
+	if ttlSeconds != 0 {
+		sz += 1 + VarintLenU64(ttlSeconds as U64)
+	}
+	if leaseId != 0 {
+		sz += 1 + VarintLenU64(leaseId as U64)
+	}
+	let out = List[U8].WithCapacity(sz)
+	if ttlSeconds != 0 {
+		AppendVarintField(out, 0x08u8, ttlSeconds as U64)
+	}
+	if leaseId != 0 {
+		AppendVarintField(out, 0x10u8, leaseId as U64)
+	}
+	out
+}
+
+/// Decodes an `etcdserverpb.LeaseGrantRequest` into `(ttlSeconds, leaseId)`.
+pub fun DecodeLeaseGrantRequest(data: List[U8], limits: EtcdLimits) -> struct(I64, I64) ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseGrantRequest")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var ttl: I64 = 0
+	var id: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x08u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseGrantRequest.TTL"))
+				}
+				ttl = vr.val as I64
+				pos = vr.next
+			}
+			0x10u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseGrantRequest.ID"))
+				}
+				id = vr.val as I64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x06u64, "LeaseGrantRequest")
+			}
+		}
+	}
+	.Ok(.(ttl, id))
+}
+
+/// Encodes an `etcdserverpb.LeaseGrantResponse`.
+pub fun EncodeLeaseGrantResponse(resp: LeaseGrantResponse) -> List[U8] {
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	var totalSz: I64 = if hdrSz > 0 {
+		1 + VarintLenU64(hdrSz as U64) + hdrSz
+	} else {
+		0
+	}
+	if resp.id != 0 {
+		totalSz += 1 + VarintLenU64(resp.id as U64)
+	}
+	if resp.ttl != 0 {
+		totalSz += 1 + VarintLenU64(resp.ttl as U64)
+	}
+	let errBs = resp.error.Bytes()
+	if errBs.Len() > 0 {
+		totalSz += 1 + VarintLenU64(errBs.Len() as U64) + errBs.Len()
+	}
+	let out = List[U8].WithCapacity(totalSz)
+	if hdrSz > 0 {
+		out.Push(0x0Au8)
+		AppendVarintU64(out, hdrSz as U64)
+		AppendResponseHeaderRaw(out, resp.header)
+	}
+	if resp.id != 0 {
+		AppendVarintField(out, 0x10u8, resp.id as U64)
+	}
+	if resp.ttl != 0 {
+		AppendVarintField(out, 0x18u8, resp.ttl as U64)
+	}
+	if errBs.Len() > 0 {
+		AppendBytesField(out, 0x22u8, errBs)
+	}
+	out
+}
+
+/// Decodes an `etcdserverpb.LeaseGrantResponse`.
+pub fun DecodeLeaseGrantResponse(data: List[U8], limits: EtcdLimits) -> LeaseGrantResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseGrantResponse")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var header = ResponseHeader.Empty()
+	var id: I64 = 0
+	var ttl: I64 = 0
+	var errStr = ""
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseGrantResponse.header"))
+				}
+				header = try DecodeResponseHeaderSlice(bs, sp.start, sp.end)
+				pos = sp.end
+			}
+			0x10u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseGrantResponse.ID"))
+				}
+				id = vr.val as I64
+				pos = vr.next
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseGrantResponse.TTL"))
+				}
+				ttl = vr.val as I64
+				pos = vr.next
+			}
+			0x22u8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseGrantResponse.error"))
+				}
+				errStr = String.FromBytes(bs[sp.start..sp.end])
+				pos = sp.end
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x1Eu64, "LeaseGrantResponse")
+			}
+		}
+	}
+	.Ok(LeaseGrantResponse{
+		header: header
+		id: id
+		ttl: ttl
+		error: errStr
+	})
+}
+
+/// Encodes an `etcdserverpb.LeaseRevokeRequest` or `LeaseKeepAliveRequest` (both have `int64 ID = 1`).
+pub fun EncodeLeaseIdRequest(leaseId: I64) -> List[U8] {
+	if leaseId == 0 {
+		return []
+	}
+	let out = List[U8].WithCapacity(1 + VarintLenU64(leaseId as U64))
+	AppendVarintField(out, 0x08u8, leaseId as U64)
+	out
+}
+
+/// Decodes an `etcdserverpb.LeaseRevokeRequest` or `LeaseKeepAliveRequest`.
+pub fun DecodeLeaseIdRequest(data: List[U8], limits: EtcdLimits) -> I64 ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseIdRequest")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var id: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x08u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseIdRequest.ID"))
+				}
+				id = vr.val as I64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x02u64, "LeaseIdRequest")
+			}
+		}
+	}
+	.Ok(id)
+}
+
+/// Encodes an `etcdserverpb.LeaseRevokeResponse`.
+pub fun EncodeLeaseRevokeResponse(resp: LeaseRevokeResponse) -> List[U8] {
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	if hdrSz == 0 {
+		return []
+	}
+	let out = List[U8].WithCapacity(1 + VarintLenU64(hdrSz as U64) + hdrSz)
+	out.Push(0x0Au8)
+	AppendVarintU64(out, hdrSz as U64)
+	AppendResponseHeaderRaw(out, resp.header)
+	out
+}
+
+/// Decodes an `etcdserverpb.LeaseRevokeResponse`.
+pub fun DecodeLeaseRevokeResponse(data: List[U8], limits: EtcdLimits) -> LeaseRevokeResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseRevokeResponse")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var header = ResponseHeader.Empty()
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseRevokeResponse.header"))
+				}
+				header = try DecodeResponseHeaderSlice(bs, sp.start, sp.end)
+				pos = sp.end
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x02u64, "LeaseRevokeResponse")
+			}
+		}
+	}
+	.Ok(LeaseRevokeResponse{ header: header })
+}
+
+/// Encodes an `etcdserverpb.LeaseKeepAliveResponse`.
+pub fun EncodeLeaseKeepAliveResponse(resp: LeaseKeepAliveResponse) -> List[U8] {
+	let hdrSz = ResponseHeaderWireSize(resp.header)
+	var totalSz: I64 = if hdrSz > 0 {
+		1 + VarintLenU64(hdrSz as U64) + hdrSz
+	} else {
+		0
+	}
+	if resp.id != 0 {
+		totalSz += 1 + VarintLenU64(resp.id as U64)
+	}
+	if resp.ttl != 0 {
+		totalSz += 1 + VarintLenU64(resp.ttl as U64)
+	}
+	let out = List[U8].WithCapacity(totalSz)
+	if hdrSz > 0 {
+		out.Push(0x0Au8)
+		AppendVarintU64(out, hdrSz as U64)
+		AppendResponseHeaderRaw(out, resp.header)
+	}
+	if resp.id != 0 {
+		AppendVarintField(out, 0x10u8, resp.id as U64)
+	}
+	if resp.ttl != 0 {
+		AppendVarintField(out, 0x18u8, resp.ttl as U64)
+	}
+	out
+}
+
+/// Decodes an `etcdserverpb.LeaseKeepAliveResponse`.
+pub fun DecodeLeaseKeepAliveResponse(data: List[U8], limits: EtcdLimits) -> LeaseKeepAliveResponse ! EtcdError {
+	try CheckMsgSize(data.Len(), limits, "LeaseKeepAliveResponse")
+	let bs = data.AsSlice()
+	let end = bs.Len()
+	var header = ResponseHeader.Empty()
+	var id: I64 = 0
+	var ttl: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		match bs[pos] {
+			0x0Au8 => {
+				let sp = ReadLenDelimited(bs, pos + 1, end)
+				if !sp.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseKeepAliveResponse.header"))
+				}
+				header = try DecodeResponseHeaderSlice(bs, sp.start, sp.end)
+				pos = sp.end
+			}
+			0x10u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseKeepAliveResponse.ID"))
+				}
+				id = vr.val as I64
+				pos = vr.next
+			}
+			0x18u8 => {
+				let vr = ReadVarintBounded(bs, pos + 1, end)
+				if !vr.ok {
+					return .Err(ProtoDecodeErr("truncated LeaseKeepAliveResponse.TTL"))
+				}
+				ttl = vr.val as I64
+				pos = vr.next
+			}
+			_ => {
+				pos = try HandleUnknownOrBadTag(bs, pos, end, 0x0Eu64, "LeaseKeepAliveResponse")
+			}
+		}
+	}
+	.Ok(LeaseKeepAliveResponse{ header: header; id: id; ttl: ttl })
+}

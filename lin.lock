@@ -5,9 +5,9 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.1"
-rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
+rev = "7e4cebec936793ce7bd23e50f97a315efac9f86a"
 pkg = "lin-community/bytes"
-version = "0.3.9"
+version = "0.3.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -23,9 +23,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "grpc"
 git = "https://github.com/lin-community/grpc.git"
 requested = "version:>=0.2.3"
-rev = "072230a3b463fd9aecd18d48953d1b4f92255ac0"
+rev = "17656c47da45f91523f3519c1fdc0264a3cc9e56"
 pkg = "lin-community/grpc"
-version = "0.2.9"
+version = "0.2.10"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["tls"]
 
@@ -33,18 +33,18 @@ deps = ["tls"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "0110637cbefb8baa5005529a9624f7feb5946512"
+rev = "f911911a819c7fe4b0daafbfc1167fc91168328e"
 pkg = "lin-community/pqc"
-version = "0.2.5"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "protobuf"
 git = "https://github.com/lin-community/protobuf.git"
 requested = "version:>=0.1.5"
-rev = "bfa6ae345c84ef00475200ff7383ffe907e56291"
+rev = "5a153ab04095abd80e66adf77c2cb4c43e1f281d"
 pkg = "lin-community/protobuf"
-version = "0.1.13"
+version = "0.1.14"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "gen_kit"]
 
@@ -52,8 +52,8 @@ deps = ["bytes", "gen_kit"]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
+rev = "0c4afad6ffafc5a429ea908b55f1c18a10c14178"
 pkg = "lin-community/tls"
-version = "0.5.3"
+version = "0.5.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
